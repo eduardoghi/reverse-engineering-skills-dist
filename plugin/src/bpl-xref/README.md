@@ -1,0 +1,1838 @@
+# bpl-xref PE foundation
+
+This crate implements the PE layer for the Rust migration. The public `bin/bpl-xref`
+launcher continues to run the Python CLI. The development executables read a PE and
+either report the time, counts, and analysis budget of its headers and symbol tables
+or run the experimental `strings` command.
+
+```sh
+python src/bpl-xref/build.py
+python src/bpl-xref/check_fixtures.py
+python src/bpl-xref/check_strings.py
+src/bpl-xref/target/tools/bpl-pe-inspect FILE
+src/bpl-xref/target/tools/bpl-xref strings FILE
+```
+
+Use `bpl-pe-inspect --tables` to inspect individual ordinals, aliases, forwarders, IAT
+slots and base relocations. Names are hex encoded so arbitrary input bytes are preserved
+and safe to write to a terminal. The text is a development format.
+
+## strings
+
+`strings` prints one sorted line per literal and string table entry, without addresses or
+IDs, so two builds can be compared with `diff`. The Rust command reproduces the Python
+contract, including AnsiString and UnicodeString headers, PChar and PWideChar candidates
+found through relocated pointers, CP1252 and UTF-16LE decoding with the reference
+replacement rules, control-character escaping, and RT_STRING entries labelled with the
+exported name of their TResStringRec record. A file without a relocation directory uses
+the header scan and the aligned word-pair fallback for records. Malformed resources and
+records are skipped or reported as partial instead of hiding the usable entries.
+
+The resource walker is bounded by the declared directory span, a per-directory entry
+count, a cumulative entry count, a depth limit and a cycle check per path. Metadata and
+payloads are validated separately. A directory that leaves its declared span is still
+walked when its bytes are mapped, and the anomaly marks the table as partial. Literal
+spans borrow one mapped file region and are decoded only when a line is built. Reads,
+`memmem` and `memchr` scans, Unicode classification, `repr` construction, sorting and
+output buffers all charge the budget before the work. Line and label sorts also charge
+the compared width, not only the number of comparisons. Relocation targets are read
+through `Relocations::scan_highlow`, which avoids materializing one record per relocation
+in large packages. Unicode printability comes from a generated table for Python 3.14.10
+`unicodedata` 16.0.0, not from a hand-written approximation. Partial or invalid resource
+and relocation recovery is kept in the analysis result and reported on stderr, while
+stdout stays identical for valid files.
+
+## Reference index, str and flags
+
+`str` and `flags` share a compact inverse reference index. With a relocation table,
+one pass over the HIGHLOW slots stores `(target, site)` pairs sorted by target, so each
+query is a binary search instead of another full scan. Without a relocation table the
+fallback scans code once for the requested targets and caches the result. Complete,
+partial, invalid and absent relocation states remain distinct. A partial table only
+indexes validated slots, and an invalid table does not fall back to code scanning.
+
+`str` runs on one `Analysis` session. It finds the raw CP1252 and UTF-16LE
+matches, the literals and resourcestrings and their references as the Python
+reference does, then asks `Analysis::operand_claims` once for every reference in
+code, with the value its bytes encode, so the claims depend on the set of
+references and never on the order of the needles. Each reference prints two
+kinds of evidence apart. `ref?` instead of `ref` marks a pointer that no exact
+flow confirms as the operand of an instruction, and the reference stays listed.
+The owner line says no more than the owner claim:
+
+| Owner claim | Line |
+| --- | --- |
+| `Exclusive` | `function 0x...`, the line of the Python reference |
+| `Reached` | `reached from 0x..., not proven exclusive` |
+| `Conflict` | `owners disagree (0x... or 0x...)` |
+| `Probable` | `probably in 0x... (partial flow, not verified)`, or a greedy, open or unreliable flow |
+| `NotRecovered` | `nearest prologue 0x..., not checked to reach it`, the line of the Python reference without Capstone |
+| `NotAnalyzed` | `owner not determined (work budget)`, or memory, re-decode budget, flow or batch limit, then the nearest prologue line |
+
+A frame stub that links an owner adds where the stub starts. The nearest
+prologue (`55 8b ec` before the site in its section) and the exports around the
+site are structural, built from the literal catalog, so a query without
+references in code builds neither the code index nor the CFG session.
+
+The lines are paid before the claims are asked. `str` first charges the lines
+as they print without attribution (every reference in code marked `?` and its
+nearest prologue, as the Python reference without Capstone prints it), then a
+bound on the owner line of each reference in code, and the indexes and the session
+get what is left. The bound is the worst owner line with its indented copy and,
+for a reference without a structural line, the vector of its lines. A quota that
+stops the indexes of the Locator leaves every site not analyzed, as one that
+stops the batches does. Printing runs on a budget limited to what was paid, so
+it never runs out after the claims, and a line that cost more than its bound
+would be refused rather than charged to nobody. stderr ends with the owner line of
+`WorkSummary`, an operand line and, when a reference has `?`, a note on the
+mark. A budget that pays the lines but not the owner bound, or a quota that
+stops the query itself, prints the lines without owner lines and with every
+reference in code marked `?`, since no flow confirmed any operand, and says so
+on stderr. A partial attribution exits 0.
+
+`flags` prints no reference lines, as in the Python reference, so it does not
+use the claims. It reproduces the Rizin flag names, import thunks, literal sanitization, collision suffixes, range mode and
+stderr counts. The experimental commands use a bounded memory and work floor so dense
+small packages with large relocation tables still fit, while the absolute caps remain.
+
+## calls
+
+`calls` lists the direct calls and jumps and the relocated pointers that lead to each
+target, a hex address or an exact export name (a hex reading wins, so `face` is
+0xface), in the order of the arguments and without repetition. A hex value is read as
+Python `int(x, 16)` reads it, so a negative value or one above 64 bits is a target
+without sites, written as the reference writes it, and the arguments follow argparse,
+which takes a dash before a digit as a value. `sites::scan_direct_sites`
+finds the same sites as the Python scan, every `E8`/`E9`, `0F 8x` and `7x`/`EB` whose
+target is queried, in the file bytes of each executable section. It shares the loop
+over direct calls with the code index, charges three units per byte for each block of
+4 KiB before reading it and one search per candidate, and keeps the last address of the
+last block scanned in full when a quota stops it. A `jcc rel32` that ends at the last
+byte of its section counts, which the Python scan misses by one byte. Pointers come from
+the reference index, as in `str`.
+
+Every site of every target is claimed in one analysis session, the branches with
+`Analysis::branch_claims` and the pointers with `Analysis::operand_claims`, so the
+claims depend only on the set of sites. A branch site is printed plain when an exact
+flow confirms an instruction start there (or the checked start of an exception stub),
+marked `?` otherwise, calls included, and left out only when the claim proves it inside
+another instruction or table. A pointer in code is printed plain when an exact flow
+confirms an instruction whose operand field at the site encodes the target, and marked
+`ptr?` otherwise, such as a matching value inside another instruction or a pointer in data
+that no metadata recognizes, like the self pointer of a VMT. It is never left out. A
+pointer outside code stays plain, with its section line. The Python reference marks no
+pointer. The lines below each site are those of `str`, from the same renderer
+(`commands::Describer`). That is `in section NAME` outside code, and otherwise the owner
+line of the table above, the nearest prologue when no flow names an owner, and the `prev
+export` and `next export` lines.
+
+stderr gets the work summary of the session. The owner and site counts cover every
+site, branches and pointers, and an enumeration that a quota stopped is reported as
+incomplete. A target without sites then says that the search stopped instead of
+claiming that it has no references, and a target with sites ends with a line saying
+that more may exist. Both lines name the quota that stopped the enumeration, `(work
+budget)` or `(memory budget)`, the cause of the enumeration line in stderr. The sites left out as inside another instruction or table are
+counted only in stderr. A target whose every site was left out says that it has no
+references, as the reference does for the jumps it drops, so stdout keeps the text
+of the reference where both agree. Exit 0 for a partial result, 1 for an unknown name
+or a data error, 2 for a usage error.
+
+## DFM forms
+
+`dfm` reads RCDATA resources whose payload starts with `TPF0`, using the same bounded
+resource walker as `strings`. The binary reader keeps typed integer, float, string,
+identifier, set, list, collection and binary values. Text and JSON serializers consume
+the same tree. Collections retain their optional index and property order, and the
+`--no-geometry` filter is applied during serialization without cloning the tree.
+
+Extended and Currency values keep their original encoding in the tree. Extended is
+decoded as an IEEE 80-bit value with one correctly rounded scaling. Canonical normals
+have a nonzero exponent and the explicit integer bit set. A nonzero exponent with a
+clear integer bit is an unnormal, which x87 does not support, so it becomes NaN while
+its bytes stay in the tree. Exponent zero with a clear integer bit is the canonical
+subnormal encoding, and a clear integer bit with an all-ones exponent is a
+pseudo-infinity or pseudo-NaN, also reported as NaN. This corrects the intermediate
+`ldexp` underflow and the `mantissa << 1` test in the Python command. Currency is divided by 10000 with a single correctly rounded integer
+ratio, so converting the integer to f64 first cannot round twice. A child position must be
+an integer value; any other type is rejected so no unescaped text reaches the serializer.
+The `--no-geometry` filter removes geometry properties from objects and collection items,
+as the Python command does, but not from values inside lists.
+
+The command supports listing, selection by resource, class or object name, text output,
+JSON, events, PE32 and PE32+. Resource recovery states and diagnostics are reported on
+stderr.
+
+`--events` associates identifier properties with methods. A property is an event when
+its name starts with `On` or when its handler is a method of the class that owns the
+form or inline frame, which covers names such as `BeforePost`. An exact exported method
+of the owner class comes first. Otherwise the published method tables of the owner class
+and its ancestors are searched in order, so an override in a derived class wins. When
+the ancestry continues in another module, the output names that module instead of
+guessing. Without an exact or published match, exported methods with the handler name
+are printed as guarded candidates, at most ten, and no candidate is chosen. An
+unresolved handler with no candidate gets an explicit diagnostic. Collection items are
+traversed and their component path includes the property and item index.
+
+Exported and published targets must be file-backed code. An exported method pointing at
+an invalid address is omitted and counted as skipped, while a published method with an
+invalid target is shown as a guarded line with its target kind. Homonymous classes in
+different units keep their unit in the exported index. Matching exported names that
+point at one address are treated as aliases, but distinct addresses for the same class
+and method stay guarded and name the unit ambiguity instead of being called exact.
+When a derived published table is only partially recovered, a recovered method is still
+proven, but a miss no longer falls through to a base method as a normal match because
+the missing entries may hold an override. A partially recovered export table also makes
+an exact or published association unproven, because a missing name could point at another
+destination or take precedence. A valid export that shares its class and method with a
+discarded invalid target is presented as guarded for the same reason. Partial or invalid
+method, ancestry, export and import tables are reported on stderr.
+
+The DFM commands use a bounded memory floor so large form packages fit the cumulative
+parser and serializer accounting while the absolute caps remain in force.
+
+## Instruction decoder
+
+The `x86` module is the bounded 32-bit decoder built on `iced-x86`. It is an
+internal foundation for the later commands and does not add a public CLI
+command yet.
+
+Decoding reads at most 15 bytes from one mapped, file-backed, executable RVA
+region. It never crosses a section boundary, never reads zero-fill or truncated
+bytes, and distinguishes an invalid instruction, a truncated instruction, an
+unmapped address, an unbacked region and a budget failure. An invalid
+instruction never supplies a length for control-flow advancement. `Decoder::new`
+also rejects PE32+, non-I386 machines and images whose range leaves the 32-bit
+address space.
+
+The typed IR keeps the address, length, mnemonic and `Code` identity, explicit
+operands, register and memory access, conditional access, flags, segment
+prefixes, absolute and relative targets, stack effects and implicit memory.
+General registers are stored as masks, partial writes retain their 8, 16 or 32
+bit width, and memory operands retain base, index, scale, displacement, size,
+address width and effective segment. `fields` keeps the offset and size of the
+displacement and of the first immediate, as the decoder read them. Sixteen-bit forms use SI/DI, thirty-two-bit
+forms use ESI/EDI, and string destinations keep ES while source overrides such
+as FS remain visible. Repeated string accesses keep their element width and
+conditional access, and an implicit memory access equal to an explicit operand
+is not reported twice. The IR is fixed-size and contains no heap allocation.
+Instruction is 184 bytes, Operand 16, MemoryOperand 12 and Access 76 on the
+pinned toolchain. The 15 original bytes are not duplicated because they can be
+recovered safely from the original `PeView` using the address and length.
+`stack_pointer_increment` is only iced's push/pop/call/ret and fixed-adjustment
+delta. It is not a complete model for `leave`, `mov esp, ebp`, `add esp, reg` or
+`xchg esp, reg`.
+
+The fixed-size masks aggregate general registers by their 32-bit index. Write
+widths are kept, but AL and AH both map to EAX, and reads are not split by
+width. The exact accesses, including LAHF/SAHF and explicit AL/AH operands, are
+available from `Decoder::for_each_exact_register_access`, which re-decodes the
+original bytes and charges the work to the budget. The fixed arrays for other
+registers and implicit memory are bounded; `Access::is_complete` is false when
+an exceptional instruction such as SKINIT, PUSHAD or ENTER with maximum nesting
+exceeds them, so a truncated access list is never presented as complete.
+Consumers must check `Access::is_complete`, and stage 4 must recover the full
+implicit memory effects before using them in dataflow.
+
+`Decoder::new` charges the iced factory collections before semantic
+collection. iced has no API to reserve these capacities. The generated
+`add_implied_accesses` arms bound implicit registers at 82 and explicit
+operands add at most 10, while ENTER with nesting level 31 adds 62 implicit
+memory writes. The charge therefore covers 320 register entries, 256 memory
+entries and 40 work units per instruction, including the cumulative `Vec`
+growth from the default capacities 10 and 8.
+
+A separate compatibility renderer reproduces the Capstone 5 text used by the
+Python command, and `fingerprint` hashes it. It is not used for semantic
+decisions. Like Capstone, it leaves `st(0)` implicit in the x87 register forms
+whose destination it is (`fxch st(1)`, `fmul st(0)` for `D8 C8`), prints F3
+before `cmps` and `scas` as `repe`, prints negative `and`, `or`, `xor` and
+`test` immediates as hexadecimal of the destination width (`and word ptr
+[eax + 0x20], 0xfffd`) and hides the implicit `xlatb` memory operand that the
+IR retains. It keeps the operand-size jump target that iced, GNU objdump and
+ndisasm agree on, `0x1000` for `66 e9 fc ff` where Capstone prints
+`0x411000`. Over the instructions of the corpus flows it matches Capstone
+token for token, so the equality holds for what 32-bit Delphi code emits and
+not for every encoding. Generated byte sequences still differ in forms that
+the corpus does not contain, such as far branches (`ljmp`), `arpl`, `enter`
+with a negative frame size, `bnd` and `notrack` prefixes, undocumented x87
+aliases, the SSE comparison pseudo-operations (Capstone prints `cmpltps xmm0,
+xmm1` where this renderer prints `cmpps xmm0, xmm1, 1`, for every predicate
+from 0 to 7 in the `ps`, `pd`, `ss` and `sd` forms), `rcl byte ptr [eax]`
+without the `, 1` that this renderer keeps for `d0 /2` with a memory operand,
+and branches with an operand-size prefix, whose 16-bit target, as in `66 e9`,
+this renderer keeps on purpose.
+
+## Code index
+
+`CodeIndex` builds one ordered start index per image from the export table,
+published method entries, virtual method slots, direct call targets and Delphi
+prologue bytes. It reuses the parsed `ExportTable`, `ImportTable` and
+`ClassIndex` and does not duplicate their parsers. Export, published-method and
+VMT targets are accepted only when `method_target` classifies them as
+file-backed code. Import slots, zero-fill, truncated regions and addresses
+outside executable code are not usable starts.
+
+Export names are classified as `Function`, `Data` or `Unknown`. Resourcestrings
+and class VMTs in CODE are kept in `exports()` with `Data` kind but are not
+promoted to function starts. Unknown names remain candidates with
+`EXPORT_UNKNOWN` evidence, and mangled `$` names stay functions even when they
+start with `@` or contain `_`.
+
+Every start keeps an evidence mask. Exported and published-method starts are
+metadata evidence. VMT slots, including the negative TObject slots allowed by
+the detected layout, direct calls and prologues are candidates. A call
+target found in raw bytes does not prove that the address is an instruction
+start, and a boundary match does not prove that it is a function. The `boundary`
+helper checks four-byte alignment and the same previous-byte patterns used by
+the Python implementation, reading the previous bytes through `PeView` and only
+within the same mapped region. A file-backed executable section start is a
+structural boundary with `SECTION_START` evidence, not a confirmed function.
+The heuristic remains a heuristic.
+
+The index records export and relocation table states, published-method table
+states, import states, virtual classes without a known end, truncated or
+unreadable executable sections and counts of rejected call and prologue
+candidates. The VMT walk is
+limited to the file-backed region and reads only complete four-byte slots.
+Queries use binary search over one sorted vector. Aliases keep separate export records but merge
+into one start with all evidence bits.
+
+Starts are collected in a budgeted hash table and sorted once. The index charges
+memory, every export entry, per-candidate work, rejection paths, hash growth,
+transfer, comparisons and sorting. Queries by binary search are not charged by the index. Consumers
+that iterate `starts`, `metadata_starts`, `candidate_starts`, `exports` or
+repeat `previous_start`/`next_start` must charge their own work first. No CFG,
+block recovery, exception handler or jump-table logic is part of this stage.
+
+## VMT and RTTI
+
+`vmt` finds Delphi classes through the `vmtSelfPtr` self pointer in both supported
+layouts, the -0x4C slots of Delphi 2 to 2007 and the -0x58 slots of Delphi 2009 and
+later. With a relocation table only relocated dwords are tested; an absent table
+falls back to aligned dwords in each section. A candidate is kept only when the
+layout's class name slot points at a printable ShortString. The layout with more
+classes wins, and a tie keeps the older layout, as the reference does.
+
+The class index stores the VMT, name and interface table entries once. Parent cells
+resolve either to another class in the image or to an import slot; the imported name
+is shortened only in the class listing, while the ancestry line keeps the full import
+name. Published method and field tables are read with explicit lengths. Every compound
+record, including its header and name, must fit in one file-backed mapped region.
+Fields resolve their class through the class cell table, including imported classes.
+The structure marks built from class cells, VMT header pointers and interface method
+tables bound virtual slots and published tables, so a slot past the next structure is
+not reported.
+
+The relocation state is kept in the index. An absent directory allows the aligned
+dword fallback. A present directory, even one that is damaged or has no readable
+bytes, is never silently replaced by that fallback. Partial relocations only expose
+validated records, and `vmt` reports the state and issue counts on stderr. Candidates
+also record whether they came from relocations or from the dword scan.
+
+Method, field, field-class and interface tables have their own complete, partial,
+invalid and absent states. The status and issue counts reach `VmtReport` and the CLI.
+A field class cell that cannot be read or an index outside the class table damages
+the field-class state, while a readable reference to a class outside the image stays
+a legitimate unknown. An ancestry chain interrupted by a cycle or a corrupt parent
+is partial, not complete, and the invalid parent is kept in the list report.
+
+`enum` scans the file once for `tkEnumeration` type infos and matches each requested
+name whole or as the part after a class qualifier, case-insensitively. It validates
+the ShortString length, the OrdType byte, the value range and every value name, and
+resolves a subrange base through a local cell or an import slot. A local base must be
+a complete `tkEnumeration` with valid value names, the same OrdType, and a range that
+contains the subrange. An imported base is labelled external and not verified. A complete names
+table and a validated base stay distinct from a structure whose names or base could
+not be recovered. The output labels the last case instead of claiming a subrange.
+A file offset that maps to more than one RVA is reported as ambiguous and skipped.
+The whole record must fit in one mapped region; overlay candidates without an RVA are
+reported and skipped, avoiding the Python traceback.
+
+`vmt --names` only exports published methods whose address is a plausible byte in
+file-backed executable code. Import slots, zero-fill, padding without content,
+truncated regions and addresses outside executable sections are counted and reported
+on stderr, not sent to Ghidra. This stage does not confirm that the byte is a real
+function start; that needs the decoder and CFG from a later stage. `vmt` and `enum` reject PE32+ images, keep the Python exit codes
+for absent classes and types, and escape names from the file before writing. Virtual
+slot and interface metadata are exposed through `ClassIndex` for the later `vcall`
+stage; call resolution is not implemented here.
+
+## Borland names and Delphi signatures
+
+`abi::signature` decodes a Borland decorated name (`@Unit@Class@Member$qqr...`) and lays out
+its parameters for the Delphi 32-bit conventions. No command uses it yet. It follows the grammar
+of Agner Fog's calling conventions manual (section 8.2) plus the forms measured in Delphi 5
+packages (`y` method pointers, `z`, procedural `q...$`, `a<N>$` arrays, `t<n>` repeats and
+`%...%` templates). A method pointer is two stack dwords even when written `ynp`, as the
+`ret N` of those routines shows, and one pointer only by reference (`r`). Other pointers
+around `y` were not measured and make the name malformed. The name never codes the return
+type, so the signature has no result location, and the constructor is the only routine
+said to return its object in EAX.
+
+Register parameters take EAX, EDX and ECX after Self and the constructor or destructor flag in
+DL. A location that depends on what the name does not say is `Loc::Unknown`. That covers named
+types without a measured size, every parameter after one of them, the stack parameters when a
+hidden result may be on the stack, all stdcall and cdecl parameters, and the parameters of
+compiler helpers such as `@System@@LStrAsg`. The dwords the callee removes are `Exact`, a
+`Range` when a hidden result may add one, or `Unknown`. A member whose first parameter is a
+metaclass is `SelfKind::Ambiguous` and keeps only the locations both readings share. Names of
+253 bytes or more may have been cut or altered by the linker and are `Truncated`, without
+locations, while a shorter name that breaks the grammar is `Malformed`.
+
+Decoding charges the shared budget before it reads, at most `4 * bytes + 64` work units per
+name, and an exhausted budget or the nesting and parameter bounds are a `Stop`, apart from a
+malformed name. Unit names with dots (Delphi 2009 and later) only have grammar tests, since no
+measured package uses them.
+
+## Call effects
+
+`abi::EffectCache` gives the dataflow the effect of each call (`dataflow::CallEffects`), with
+the source of every field (`abi::EffectEvidence`). No command uses it yet. The sources are the
+body of a local callee, the RTL table (`abi::rtl_table`), the decorated name and the register
+convention. Without a source the effect is the one of `ConservativeEffects`, which destroys
+EAX, ECX and EDX, keeps EBX, ESI, EDI and EBP under the convention, leaves the stack unknown
+and may not return.
+
+- The body (`abi::read_body`) is read only from an exact flow and at depth 1, so no fact
+  depends on another routine. Its normal `ret N` give the bytes removed when they agree and
+  the body has no tail and no other exit, such as a far return. The `ret` of a finally body
+  goes to the pushed continuation and is left out. The body proves `NoReturn` only when it has no `ret`, tail, unresolved call or
+  other exit. A callee-saved register it writes while it cannot give the entry value back
+  (no load or `pop` writes it, or nothing in the body reads it) is destroyed. A read and a
+  reload prove no restore. The dataflow of the body, every call of it under
+  `ConservativeEffects`, proves a register kept when every normal `ret` it reaches holds the
+  entry value, restored from the stack or from another register, with no hypothesis
+  (`BodyProven`) or only with the convention for its calls (`BodyProvenUnderAbi`). Any other
+  hypothesis, such as `NoAlias`, proves nothing, and since those calls leave the stack
+  unknown a save that crosses a call is not proven. A body that writes none of the four and
+  has no exception handler keeps them without the dataflow, under the convention when it
+  makes calls. This dataflow has the ceilings of a flow of its own, apart from those of
+  the analysis of the function, so a function whose body needs it may pay both. A quota
+  that stops it refuses the whole body, the bytes removed included, and the callers take
+  the default effect with that quota as its cause.
+- A row of the table holds what the flow of an `@System@@` routine of a Delphi 5 package
+  shows (the bytes removed, the callee-saved registers a leaf never writes, the ones it
+  destroys) with the SHA-256 of its bytes. Only helpers that the public `System` unit of
+  Delphi 5 declares have a row. It applies to a local export of that name whose
+  bytes have that digest in an image with the marks of a Delphi 5 runtime, and never to an
+  import, whose bytes are not in the image. The same bytes exist in later versions, so the
+  image must have the time stamp the Borland linker wrote before Delphi 2006, the exports that
+  came with the Delphi 5 runtime and none of a later one (`rtl_table::version_evidence`). The
+  marks are a heuristic checked against public sources and one runtime package, not a general
+  identification of the Delphi version. Without them the call keeps the conservative effect of
+  the table (`OtherVersion`).
+- Precedence per field. The body proves the stack, then the table, then an exact count of
+  the name. Two proofs that disagree, or returns of the body that disagree, leave it unknown
+  and count the conflict, and a name the body or the table contradicts is overruled. A count
+  from the table carries `RtlMeasured`, from the name `AbiAssumed`, from the body nothing.
+  `Returns` is never given, and the result is always EAX, since no source shows a routine
+  without one. A register destroyed by the body or by the table stays destroyed. Otherwise
+  the table gives `Measured`, first among the sources, unless the body disagrees with it on
+  the stack or its returns disagree. Then a proof of the body with no hypothesis gives
+  `BodyProven`, a proof under the convention gives `BodyProvenUnderAbi`, and the rest stays
+  `Assumed`. So `BodyProven` appears only where no row applies. The count the body removes
+  also settles the reading of Self of a member whose first parameter is a metaclass
+  (`abi::settle_self`).
+
+`EffectCache::prepare` does the work of the callees before the dataflow asks, since
+`CallEffects::effect` takes no budget. `EffectCache::prepare_handlers` prepares in the same
+way the routine that the stub of each try/finally frame jumps to. The evidence of
+H-EBP-HANDLER is the row of `HandleFinally` applied at that routine (its name, its bytes and
+the marks of Delphi 5); a stub that jumps elsewhere or to an import has none, and the value
+queries refuse a function whose stub a cumulative quota left unprepared. A cache belongs to the image of its first
+preparation, and the evidence of the version with it, so it refuses another image
+(`CfgError::ImageMismatch`). A `CallRef` does not carry its image and the effect is found by
+the RVA of the target, so the cache does not implement `CallEffects` itself. The dataflow
+reads it only through `EffectCache::analyse` and `EffectCache::audit`, and `effect_of` takes
+the flow with its call, all of which refuse a flow of another image before reading any call.
+Their flows (`FlowOptions::LOCATE`), the reading of their bodies and of their names and the
+bytes of the rows are charged to the session. A refusal is classed by how its quota counts. The
+work of the session and of the parent, the re-decode work and the memory of the parent only
+grow (cumulative), the quotas of one flow start again with the next (per operation) and the
+temporary, retained and live memory comes back when a construction ends or a flow leaves the
+cache (temporary). The first cumulative quota that refuses a charge ends the preparation, and
+every target not prepared keeps the default with that quota as its cause. A quota of one flow or
+of the live memory refuses the body of its target only, and keeps the quota
+(`BodyRefusal::Exhausted`). An effect that a quota refused, either way, has the default fields and
+summary (`CallEffect::summary`, the one that `analyse`, `audit` and the value queries read),
+whatever its name and the table say, since its body could contradict them. The name and the row
+stay in the effect as what they said, and `CallEffect::refusal` gives the quota, apart from a
+default for want of evidence (no name, a target outside the code, an invalid start). The user
+authorized this default, during the integration of the value queries (4C-1), in place of the
+reading of the name and the table that the 4A-2 kept for a body refused by a quota of its flow. Its
+entry stays, so it is not prepared again and gives the same quota to every
+later call, the targets after it are still prepared, and the effects prepared before it stay.
+The preparation of the 4A-2 also ended at a quota of the live memory. The user authorized, during
+the integration of the value queries (4C-1), that only a cumulative quota end it. The analysis of
+a value query reads the body of its own function while it decodes the flow, and the cache keeps those facts, which are the ones
+`read_body` gives for the same flow, so a later call to that function needs neither its flow
+nor another reading.
+`examples/effects_probe.rs FILE LABEL [table]` counts the sources and their costs per call
+site, and with `table` measures the rows of a package. `BPL_XREF_EFFECTS=abi` makes
+`examples/dataflow_probe.rs` use these effects.
+
+## Reading policy
+
+- RVA mappings are unique. Physical byte ranges may alias. Reverse lookup visits every
+  matching RVA through an interval index. Regions distinguish available file bytes,
+  declared content zero-fill, alignment padding with or without file backing,
+  missing raw bytes and unmapped gaps. Readable spans stay within one file-backed
+  mapping. Conflicting virtual ranges are a structural error.
+- Round a nonzero VirtualSize up to SectionAlignment to obtain the virtual extent.
+  Use SizeOfRawData in that calculation only when VirtualSize is zero. Raw backing is
+  capped by the resulting virtual extent. The declared physical extent and actual
+  available bytes remain separately observable. The mapped image extent rounds
+  the declared SizeOfImage to SectionAlignment while keeping both values. This
+  mapper uses the 4 KiB page
+  convention of the tested Delphi corpus. Below that alignment it requires equal
+  FileAlignment and SectionAlignment and matching file offsets and RVAs for backed
+  sections. For page-aligned images it uses a 512-byte sector origin for raw
+  offsets, without inferring file bytes past the declared raw end.
+- Export tables have their own RVAs. This permits arrays before the directory
+  header that the existing fixtures require. Forwarder strings stay in the directory
+  interval. The parser distinguishes holes, invalid raw targets, forwarders and
+  mapped addresses. Invalid associations are skipped and counted. Aliases retain
+  name-table order, and indexes only confirm mapped targets.
+- Imports read descriptors up to the null terminator inside a single backed region.
+  Short, zero or overlong directory sizes are recorded. An undersized directory
+  can still produce a complete table with a warning. Malformed descriptors and
+  thunks do not erase validated records. Overlapping IAT slots are ambiguous and
+  produce an error.
+- Base relocation blocks are checked for extent and alignment. Truncation stops
+  the block walk and keeps validated earlier records. A block with an unaligned
+  page RVA is skipped as declared. An out-of-image target is excluded. ABSOLUTE
+  padding is omitted. HIGHADJ consumes its second word as data. Other types may
+  be exposed as raw records with architecture-specific semantics.
+- Table states are absent, complete, partial and invalid. Partial tables contain
+  validated entries and evidence of damage. Invalid tables have no usable entries.
+  Absent directories have no damage. The HIGHLOW API exposes these states
+  explicitly so a caller can distinguish byte-scan fallback from incomplete data.
+  Limit, allocation and arithmetic failures propagate as errors. The development
+  listing emits state and issue records alongside the data.
+- A budget covers file I/O, requested memory and processing. File I/O reserves
+  the bytes requested from disk and one EOF-check byte per input. Reading an
+  in-memory slice charges work rather than I/O. Plan a shared budget from known
+  input sizes using `Limits::for_inputs` and reuse it across image loads and table
+  parsers. The per-file cap still applies, vector growth is charged cumulatively,
+  and the debug listing has an output cap. These counters measure accounted work
+  and do not express actual RSS or isolation.
+
+Sources for the mapping policy are Microsoft's format, the Corkami samples and
+the Wine implementation, with repository fixtures and real Delphi binaries as
+compatibility checks. The parser models a bounded static view of image mappings.
+[PE/COFF specification](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format)
+[Corkami PE notes](https://github.com/corkami/docs/blob/master/PE/PE.md)
+[Wine image mapper](https://github.com/wine-mirror/wine/blob/master/dlls/ntdll/unix/virtual.c)
+
+## Build verification
+
+The script uses the exact toolchain in `rust-toolchain.toml` and Cargo's locked
+resolver. `--offline` requires the toolchain and crate cache to be provisioned.
+`--verify` builds from two source trees with remapped paths and compares SHA-256
+on the same host and toolchain. CI exercises this check on Ubuntu and builds and
+tests the executable on Ubuntu and Windows. The development executable runs
+without Cargo or Python.
+
+```sh
+cd src/bpl-xref
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+```
+
+## CFG
+
+`cfg` builds control-flow graphs on demand from a validated `PeView` and its
+`CodeIndex`. It stores compact blocks and edges, not the 184-byte `Instruction`
+IR. Instructions are re-decoded from the mapped image when a later stage needs
+operands, text or accesses. A `Flow` keeps 16-byte `BasicBlock` records, 8-byte
+`Edge` records, 12-byte `CallRef` records, 12-byte `UnresolvedEdge` records and a
+sorted block index. `CallRef` and `UnresolvedEdge` keep an explicit presence flag
+so an unknown target is not confused with RVA zero.
+
+`FLOW_LIMIT` is an address span of `0x40000` bytes, measured from the flow start
+and clipped to the containing section. It is not an instruction count.
+`FLOW_CACHE_ENTRIES` limits the cache to 32 simultaneous flows by count and is
+neither a work nor a memory budget. Instruction, block and edge limits are
+separate.
+
+### Budget
+
+`CfgBudget` is a child of the session `Budget` and never creates an independent
+allocation ceiling, because every reservation and every CFG-owned work unit is
+charged to the parent first. Decoder work is charged by the decoder itself. The
+CFG observes the parent's work counter before and after the call and attributes
+the difference to initial decoding or reconstruction without charging it twice.
+
+The budget tracks temporary memory, retained memory, session memory, total live
+memory, peak live memory, the memory charged to the parent, the volume of every
+reservation (`cumulative_bytes`, a cost statistic), session work, per-flow work
+and work spent re-decoding. The limits are `temp_live_bytes`, `cache_live_bytes`
+(memory retained by leases and the cache) and `total_live_bytes`, all below the
+remaining parent budget. Collections charge their added capacity before they
+grow, including blocks, edges, calls, unresolved references, the decode map, the
+pending queue, the leader set, the sets of failed and rejected candidates, the
+overlap-resolution arrays and the cache's administrative vectors. Memory is
+released only after the buffers it covered are destroyed, including leases,
+evicted and replaced cache entries and the relocation index of another image.
+Releasing more than a pool or a builder holds is an accounting defect. Debug
+builds assert, and release builds free only what is held and mark the session
+inconsistent (`CfgBudget::accounting_consistent`). Two other defects are
+recorded the same way, a transfer to retained memory of more temporary bytes
+than are held and a live total above the parent charge. The session keeps the
+first fault and counts the later ones (`AccountingFault`, with the pool, a
+stable site name, the amounts and whether the session was already closed).
+`CfgBudget::accounting_fault` reads it during the session, and an
+`AccountingMonitor` taken from the session also reads it after the session,
+its caches and its leases were dropped, since they release into the session's
+counters when they drop. The record holds counts and static names only.
+`AccountingFault::warning_line` gives one line for stderr. An inconsistent
+session keeps its answers, which stay correct, and only loses the reuse of
+memory. Leaks, releases smaller than the reservation, are not detected. Work
+is never restored, so eviction cannot make room by forgetting work already
+spent.
+
+The parent is charged by the session's high-water mark. A reservation charges
+the parent only for the part of the new live total above the highest live
+total already charged (`parent_charged_bytes`). Released memory is therefore
+reused by later reservations of the same session without a new charge
+(`reusable_bytes`), and nothing is ever given back to the parent, which stays
+cumulative. Each session leaves its own peak in the parent, so several
+sessions over one parent pay the sum of their peaks. Leases and caches that
+outlive their session release into its counters and never credit the parent.
+After an inconsistent release the session stops reusing memory and charges
+every later reservation in full. Locator answers belong to the consumer and are
+charged directly to the parent for each batch.
+
+The decoder scratch (`InstructionInfoFactory`) belongs to the session. The first
+flow reserves it as session memory, and every later flow of the same
+`CfgBudget` reuses it without a new charge. It holds no image state and iced
+clears it before each instruction, so reuse does not leak data between flows or
+images. Each flow still validates its own image before decoding. Session memory
+stays live until the `CfgBudget` is dropped. A build or a re-decode borrows the
+scratch through a loan that gives it back when dropped, also while unwinding
+from a panic in a consumer's visitor, so the session neither loses it nor
+reserves it again.
+
+Vector growth is charged as the capacity it adds. A growing vector moves its
+elements to a new buffer allocated apart, and the old capacity is also charged
+until the old buffer is freed. If the allocator gives more capacity than asked
+and that excess cannot be charged, the new buffer is dropped and the vector
+keeps its old one. B-tree entries are charged from the node layout of the standard
+library. A node holds up to 11 entries, an internal node adds 12 child pointers,
+and every node except the root keeps at least 5 entries. Each entry is charged a
+fifth of an internal node, and each tree charges one root node before its first
+entry and keeps it until the tree is dropped. On 64-bit targets that is 66
+bytes per decoded instruction, 31 for each queue, leader or rejected entry, and
+800 bytes per flow for the roots of the decode, failed, rejected and pending
+trees. The
+layout is not a guarantee of the standard library, so a unit test checks these
+bounds with a counting allocator. Another one checks, at every allocation and
+reallocation, that the heap requested by construction, the cache, leases and
+the Locator stays within the bytes charged for live memory, on minimal flows,
+long and branching flows, overlapping candidates, calls, jump tables, exception
+frames and Locator batches with evictions, with the four combinations of
+`include_jump_tables` and `include_exceptions`. Sizes are the requested
+layouts, so allocator rounding is outside the budget. The decoder tables that
+iced builds on the first decode are a fixed cost of the process (about 0.36 MB
+and 7 700 allocations), outside every session budget, and the shared counters
+of a `CfgBudget` are allocated by its infallible constructor before any charge.
+
+Decoding keeps aside construction work and temporary bytes for finishing the
+decoded prefix. The bytes are charged as temporary memory while decoding grows,
+so nothing else can take them before `finish`, which then draws on them before
+charging anything more. They are 144 per decoded instruction, 208 per flow and,
+per recognized table or frame, 128 plus 48 per distinct target. The amounts per
+instruction, per flow and per target follow from the element sizes. One instruction adds at most one block with its
+index entry, one call reference and two unresolved references, a vector's
+capacity reaches twice its length, and the vector that grows keeps its old
+buffer until the copy ends, which is 136 bytes rounded up to 144. The first
+growth of the five vectors that grow per instruction allocates four elements
+each, which is the part per flow. A table or frame target outside the span is
+one unresolved reference with no decoded instruction behind it, so its share
+covers that reference twice plus its capacity, and one edge. It needs about 36
+bytes on the tables measured with every target beyond the span. The 128 per
+table or frame is a fixed amount, not derived from the sizes. The first growth
+of the table, range and frame vectors is covered by it together with the margin
+of the instructions of the site, which the tests check on the first table
+or frame of a flow. A flow whose
+decoding started is therefore never emptied by a lack of memory in `finish`.
+In the unit tests, every `finish` checks that the bytes it reserved minus the
+ones it released never exceeded what it held, and the tests build the shapes
+that need the most per instruction, per flow and per target, including tables
+whose targets are all beyond the span, at sizes just above every doubling of
+the vectors and on parents swept around the smallest memory that completes the
+flow. Across every indexed start of the 21 binaries of the corpus, in both
+option profiles and with ample limits, `finish` used at most 75% of the held
+bytes and lost nothing. The retained quota and `single_flow_bytes` still refuse a finished flow
+on purpose, as described below.
+
+Work cannot be given back once charged, so the work reserve is only kept out of
+the CFG quotas and out of the parent's remaining work until the overlap
+resolution of `finish` ends. Every increase of it is checked against what is
+left of the session, the flow and the parent, and a refused increase of either
+reserve stops decoding before the instruction that needed it. The reserve holds
+96 units per decoded instruction for the linear part of `finish`, which
+includes finding the overlaps and the first pass of the resolution. From the
+first time two decoded candidates overlap, it also holds 117 units per
+candidate and once more for a greedy fallback, more past 131 071 candidates as
+described below. The rest of the exact resolution only uses the work above the
+reserve.
+
+When the exact resolution of `finish` is refused by `FlowWork`, `SessionWork`
+or `ParentWork`, its arrays are released, and the fallback, paid by its share
+of the reserve, runs from the decoded set on arrays of its own. It takes the
+candidates by lowest address from the entry, keeps one unless a kept candidate
+overlaps it, and follows only the successors of kept candidates, without
+structural successors or data ranges. The kept set has no overlap, keeps the
+entry, reaches every kept candidate from it and does not depend on the
+discovery order. It is not a subset of the exact result, since in an overlap it
+can keep the higher candidate that the exact resolution rejects. The flow
+becomes partial with the resource that refused the exact resolution and keeps
+its blocks, so a flow whose decoding started is never emptied by a lack of work
+in `finish`. `Flow::overlap_resolution` is `Greedy` for such a flow and `Exact`
+for every other one, so a consumer reads the fallback from the flow instead of
+inferring it from a partial status and overlap conflicts. The field fits in the
+padding of `Flow`, so the slot that the cache charges per entry is unchanged.
+Such a flow can still be refused by the retained quota or
+`single_flow_bytes` like any other. The 117 units bound the fallback below
+131 072 candidates, which covers `MAX_FLOW_INSTRUCTIONS`. Per candidate it
+makes at most 48 comparisons in its priority queue, 30 steps in the windows of
+14 candidates on each side, 18 in the binary search of a branch target and 14
+more for its arrays, marks and map operations. A map insertion or removal
+counts as one unit, as elsewhere in the CFG work. The tests count each of these
+operations, and below 131 072 candidates the shapes they build need at most 55
+per candidate. A flow built with a larger `max_instructions` holds 4 units more
+per candidate for each bit of its candidate count above 17, for the three
+comparisons of a deeper queue level and the one of a longer search, so 121
+units from 131 072 candidates and 125 from 262 144. Decoding holds and the
+fallback is charged the same function of the candidate count, and the increase
+at a power of two is checked against the quotas like any other.
+
+The share of the fallback is a cost in capacity. With the default limits, a
+flow with one overlap at its start keeps the exact result up to about 30 400
+candidates and ends in the fallback up to 31 300, where decoding stops and the
+fallback keeps that prefix. The tests fix these limits. Without the share, the
+same flow made of `nop` instructions decoded about 55 500 candidates.
+Leader and block collections, edge capacity, reachability arrays and in-place
+normalization are charged before the operation. Normalization compacts blocks,
+edges and calls without changing the ordered block index until all reachability
+lookups finish. If a finish reservation fails, or the `max_edges` limit stops
+the generation of edges, the result is discarded as an empty coherent partial
+flow instead of keeping blocks whose successors were not recorded. An emptied
+flow reports the reason that emptied it, which replaces an earlier partial
+reason. A block enters the block list only together with its index entry. A
+failed leader reservation also empties the flow, because a missing leader would
+merge blocks across a branch target. The `single_flow_bytes` limit is checked during
+construction and again before returning. A retained flow larger than the limit is
+discarded as an empty partial flow with `SingleFlow`.
+
+`CfgBudget::build_flow` takes a `BuildKind`, either `InitialDecode` or
+`Reconstruction`, so every build is charged to the per-flow quota. Charges,
+reservations, releases and the finish reserve are crate-private, so a consumer
+can read the counters but cannot unbalance them. `parent_mut` gives access to
+the parent `Budget`, which only accepts further charges.
+
+`CfgBudget::build_flow` returns the immutable `FlowLease`. Dropping the lease
+releases the retained bytes recorded in private fields. Several leases can
+coexist, and the budget stays queryable while they are alive. The lease does not
+expose mutable access to vectors or byte counters. Temporary construction
+memory is transferred to retained accounting without charging the parent
+again. Leases and the cache share the retained limit.
+
+### Session ceiling
+
+The parent pays the peak live memory of a session, not every construction, so a
+session that builds and drops flows one after another keeps the same parent
+charge once it has seen its largest flow. What bounds a long session is then
+its explicit work quota (`session_work`, eight times the executable bytes
+between 4 and 256 MiB) and the per-flow quotas, not the parent's memory.
+Consumers that walk a whole binary (calls, fingerprints, interprocedural
+analysis) can stay in one session as far as memory goes. Work is still
+cumulative, so very large binaries may still need several sessions or a work
+policy of their own.
+
+Building every indexed start with `FlowOptions::LOCATE` in one session with
+the default limits completes 42 430 of 63 063 flows on private package A, 29 074
+of 29 173 on package B and 34 236 of 35 261 on package C, stopped by
+`SessionWork` (and `FlowWork` for a few flows of B). The CFG leaves 14.7, 13.3
+and 2.3 MB in the parent, its peak live memory, where every reservation used to
+leave 130.8, 88.7 and 29.7 MB after 12 980, 7 805 and 5 515 flows. The peak is
+dominated by the bytes held for finishing the largest flows, so it is above the
+real heap of construction, which stayed within 7 MB above the indexes.
+
+### Cache
+
+`FlowKey` contains the full `ImageId`, the start VA and the complete
+`FlowOptions`, not a hash of the options. `ImageId` comes from `PeView` and must
+match `CodeIndex::image_id()` and `ImportTable::image_id()`. A mismatch is an
+error, never a cache hit.
+
+`ImageId` is a 128-bit non-cryptographic digest of the file bytes (two 64-bit
+FNV-style lanes). It separates images analyzed in one process by accident, and
+identical bytes always share an identity, which is correct because they produce
+identical flows. It does not resist an adversary who crafts two different files
+with the same digest and analyzes both with one cache. That case is outside the
+threat model of a session-local cache.
+
+The cache keeps at most 32 complete flows in one vector ordered from least to
+most recently used, plus the keys of the last 128 evicted flows. Both vectors
+are allocated once, with exactly those capacities, the first time they are
+needed, and the charge equals their real capacity. If the allocator returns
+more capacity than charged and the excess does not fit the retained quota, the
+allocation is undone and the cache works without that collection. They never grow afterwards,
+so a full cache that evicts to make room is never charged again for growth.
+Administrative bytes are released when the cache is cleared or dropped, and
+an allocated administration stays charged until then, so a quota that holds a
+flow alone may not hold it beside the administration.
+
+When the transfer of a finished flow to the retained pool is refused, the build
+asks the cache for room. The cache counts the least recently used entries whose
+eviction makes the flow fit, charges the eviction work of all of them at once
+as query work, and only then evicts them, so it evicts all of them or none.
+Nothing is evicted when even an empty cache would not leave room (leases and
+the administration stay), when the eviction work is refused, or for a flow
+stopped by a resource, which is already truncated. A complete flow and a flow
+that is partial for a structural reason (the final answer for its start) can
+evict. A partial flow is not cached, so after it evicts, it stays in the
+scratch slot and the victims are rebuilt when they are asked for again. The history of evicted keys is allocated only if it leaves the room of
+the waiting flow, including any capacity the allocator gives above the charge.
+Without it, a later miss of an evicted key is an initial build, which the
+`redecode_work` quota does not bound and only the session quotas do. While the
+cache evicts, the new flow is held as temporary memory and every victim is
+destroyed before its bytes are released, so the live total never rises above
+the peak of the build. A budget that is large enough never reaches this path.
+A lease does not evict, so with a full cache `CfgBudget::build_flow` can come
+out partial where `FlowCache::get` completes, and one cache never evicts the
+entries of another cache of the same session.
+
+A query charges its lookup and LRU work before it runs. If that charge fails,
+the query returns an empty partial flow with the exhausted resource through the
+scratch slot, and a stored flow and its LRU position stay unchanged. Query and
+eviction work counts toward the session and the parent but not toward
+`flow_work`, which bounds the construction of one flow, so a query neither
+inherits the work of the previous build nor consumes the quota of the next. A
+`Complete` flow is reusable. Partial flows are returned through the scratch slot
+and are not inserted. The scratch flow of the previous query is released at
+the start of every miss, before the build, so its retained bytes never decide
+the status of the next flow. A hit keeps it. Eviction does not try to finish a
+partial flow in place.
+The reference returned by `FlowCache::get` borrows the cache, so a consumer
+cannot retain a flow across eviction. It does not borrow the budget, so a
+consumer can hold the flow and charge more work, such as re-decoding one of its
+blocks, to the same `CfgBudget`. Counters record hits, misses, evictions,
+reconstructions, uncached results and refused queries.
+
+A cache binds to the first `CfgBudget` session that uses it. Queries and clear
+from another budget return `SessionMismatch` without touching entries or
+accounting. Dropping the cache without calling clear releases its entries,
+scratch and administrative capacity in the bound session. The 32-entry and
+memory limits are both rechecked after eviction attempts, so a failed eviction
+charge never allows an extra entry to be inserted.
+
+An entry may also keep the exact solution of the dataflow of its flow, for the
+value queries. The fact is evicted, cleared and dropped with its flow, so it is
+never read for a flow that the cache rebuilt, and a solution of another session
+or of a flow the cache does not hold is not kept. Its slots are allocated with
+the first fact, once, like the other administrative vectors, and its retained
+bytes count toward the memory that makes the cache evict.
+
+### Re-decoding and amplification
+
+A miss for a key among the last 128 evicted keys is a reconstruction. Its
+decoding is charged to the `redecode_work` quota as well as to the session and
+flow quotas. The construction that follows (leaders, blocks, calls, edges and
+normalization) is construction work, charged to the session and flow quotas
+only, as in an initial build. A miss for an older key counts as an initial
+build. There is no limit expressed
+as a ratio of re-decoded to decoded work. The effective bounds are absolute.
+`session_work` caps all CFG work of the session (at most 256 Mi units, and never
+more than the parent's remaining work), `flow_work` caps the construction of
+each flow (8 Mi units),
+and `redecode_work` (half the session quota, at most 32 Mi units) caps
+reconstructions inside the window. A consumer that alternates over more than 32
+flows pays full construction for each miss until one of these quotas stops it.
+`PartialReason::CacheThrash` is not produced yet.
+
+A flow keeps no instructions. `CfgBudget::visit_block`, `instruction_in_block`
+and `visit_range` decode the instructions of a block again from the image, with
+the decoder scratch of the session, as `BoundaryQuery` or `SemanticRedecode`
+work (`RedecodeKind`). Each query charges 64 units per instruction it may decode
+before decoding starts, computed from the instruction count of the block and,
+when the query stops at an address, from the offset of that address (each
+instruction has at least one byte). The decoder then spends from an allowance of
+exactly those units, so a query never charges more than it prepaid. If the
+charge does not fit, the query fails with `CfgError::Exhausted` and decodes
+nothing. `visit_range` refuses a range that needs more than
+`MAX_BLOCK_INSTRUCTIONS` instructions with `Exhausted(Instructions)` before any
+charge. Re-decoding is session and `redecode_work` work, not work of the last
+built flow, so it does not depend on which flow was built before it. The flow
+and the block must belong to the image (`ImageMismatch` otherwise), and a block
+that is not part of the flow, or a re-decode that does not reproduce the block,
+is `Internal`. Nothing is retained after the call. `CfgStats` counts one
+`boundary_queries` or `semantic_redecodes` per prepaid query and the decoded
+instructions in `redecoded_instructions`.
+
+### Boundaries and evidence
+
+Construction has two phases. Exploration decodes every candidate address
+reachable from the entry through fallthroughs and followed branch targets. Each
+address is decoded on its own, so the explored set does not depend on the queue
+order unless a quota stops exploration. A failed decode (invalid bytes, or an
+instruction that crosses the span or section end) ends only the path that
+reached it.
+
+Resolution then chooses the instructions of the flow. When two reachable
+candidates overlap, the lower start wins and the higher one is rejected, unless
+the lower one is reachable only through the higher one, in which case the lower
+one is rejected. Reachability is recomputed after each rejection, so targets,
+calls and references that depended only on a rejected candidate disappear with
+it. Conflicts are settled one at a time in address order. A rejected candidate
+that is reached again without being covered by a kept instruction is restored,
+for at most 16 repair rounds. Blocks, edges, calls and unresolved references are
+derived only from the kept instructions, and every reference starts at a kept
+instruction inside a kept block. The result does not depend on discovery order
+when no quota stops construction.
+
+Resolution first runs the classic loop, which recomputes reachability over
+every candidate after each conflict, while its paid work stays within the fixed
+cost of a decremental algorithm. That cost covers building the adjacency of the
+candidates, a spanning tree that prefers paths through candidates that cannot
+lose a conflict, one sweep and one repair round, and is linear in candidates,
+structural successors and data ranges up to a binary search per edge. A flow
+with no conflict, or with few, therefore pays exactly what the loop pays. Past
+that cost the loop stops and the decremental algorithm runs from the start. It
+settles the conflicts in the same order with the same rule and the same repair
+rounds, and its result is the same set. When a rejection detaches part of the
+tree, the detached candidates hang again from a reachable predecessor chosen by
+a hash of its address, or are lost, and every operation of it is charged before
+it runs. Its cost is linear on the overlap shapes measured, real and synthetic,
+but it has no proven worst case. Addresses chosen against the hash make every
+rejection move the same detached part, and the tests build such a case. The
+work of a resolution is therefore the work of the loop when the loop ends within
+the fixed cost, and otherwise that cost plus the work of the decremental
+algorithm, with no bound relative to the loop. The quotas, not the algorithm,
+bound what one flow can spend.
+
+A branch to a kept instruction boundary splits the block, and blocks are never
+emitted with overlapping ranges. Blocks end at branch targets, after conditional
+or unconditional transfers and after terminators. Interrupt, exception and
+indirect-branch instructions end the flow without a fallthrough. A far branch is
+recorded as `FarBranch` without following a target.
+
+Every required successor of a block end is either an edge or an unresolved
+reference of that site. `OutsideSpan` marks a successor beyond the span or
+section, `InvalidInstruction` a successor that does not decode, `InsideInstruction`
+a successor inside an instruction that is in a block of the flow, `Overlap` a
+successor rejected because it
+covers a kept instruction it depends on, and `Deferred` a successor that a quota
+left undecoded (including the fallthrough of a call). When the block quota
+leaves out the instruction that covers a target, the target cannot be checked
+against the flow and is `Deferred`, and the flow is partial with `Blocks`.
+
+Only strong metadata (exports with function names, published methods and VMT
+slots) marks a transfer as an exit to another function. The check runs before
+the span limit, so a jump to a strong start before or after the entry is the
+same `TargetFunction` exit. This records the metadata, not proof that the target
+is an independent function. `DIRECT_CALL`, `PROLOGUE`, `SECTION_START` and
+`EXPORT_UNKNOWN` are not promoted and do not stop a flow, and a backward jump to
+such a start stays `OutsideSpan` and partial. It is never presumed to be a tail
+call. `ExportKind::Data` never becomes a function start. A target equal to the
+flow entry is never treated as an exit.
+
+A fallthrough is not a transfer and does not consult function metadata. Code
+that falls into a following strong start (for example after a call that does
+not return) continues inline and can stay complete. None of the 20 303 metadata
+flows sampled from six real Delphi binaries does this.
+
+A call reference is created only from a kept instruction. Each entry keeps its
+own site, optional target and classification (`Local`, `ImportUnambiguous`,
+`ImportAmbiguous` or `Unresolved`). Two calls to the same target remain two
+references. Calls do not expand the target flow. A raw `E8` byte inside another
+instruction or in data does not create a reference. A direct call whose target
+equals an import slot address is a local call to that address, not proof of a
+call to the imported function. An indirect call is resolved only when its
+operand is a 32-bit absolute memory slot without base, index or segment prefix.
+The slot is looked up with both `slot_at` and `by_slot`, so unambiguous and
+ambiguous import slots stay distinct. Other indirect calls remain unresolved with
+an explicit reason. Indirect branches record an unresolved `IndirectBranch`
+reference and do not make the intraprocedural flow partial. `Near16` keeps the
+effective 16-bit target produced by the decoder and is rejected only when that
+value does not map into the image.
+
+### Jump tables
+
+With `include_jump_tables`, construction runs in recovery rounds. Each round
+explores the closure of the entry and of the targets of the current structures,
+resolves overlaps with the structural successors and table bytes of that state,
+and recognizes the tables again from the kept instructions. No recognizer
+result of an earlier round is reused. The previous state only tells the
+recognizer which tables were exclusion zones of this resolution, for the
+dependency rule below. The explored set only grows. Rounds converge when the
+recognized state (sites, descriptors, targets, reasons and confirmation) equals
+the state used for the resolution and every table in it is confirmed. A table
+is confirmed when every distinct target inside the span is the start of a kept
+instruction. An unconfirmed table at that point is rejected, which changes the
+state and runs another round. A repeated state or `MAX_RECOVERY_ROUNDS` starts
+a monotonic reduction that keeps only records equal in consecutive states, and
+the sites left out of it are `StructureUnsettled` with `RecoveryRounds`. The kept
+set of the final state is applied once, at the end. With the option off,
+construction is the single exploration and resolution described above.
+
+A site is `jmp dword ptr [index*4 + disp32]` without a base register, with an
+index other than `esp`. Its bound must dominate it on a linear chain of at most
+`MAX_BOUND_CHAIN` kept instructions linked by fallthrough, the jump included.
+No instruction of the chain after the comparison may be the target of a kept
+branch, of a structure, or the entry. The accepted bounds are these:
+
+- `cmp selector, imm` followed by `ja` (count `imm + 1`) or `jae` (count `imm`),
+  with no flag write between them and the fallthrough leading to the jump;
+- `and selector, 2^k - 1`, count `2^k`.
+
+Between the comparison and the jump, the selector may only be copied with a
+32-bit `mov`, zero-extended with `movzx` from an 8-bit or 16-bit register, or
+replaced by one byte read from an index table (`movzx r32, byte [r + disp32]`, or
+`mov r8, [r32 + disp32]` into the low byte of the register that addresses it). A
+comparison of a narrow register is accepted only when the jump uses its zero
+extension. Adjustments before the comparison do not matter, because the
+unsigned comparison tests the adjusted value. Signed or reversed conditions,
+other masks and any other write to the selector make the site
+`JumpTableAmbiguousBound` when the chain holds evidence of a bound for the
+selector, which is a conditional branch, a `cmp` or `test` of the selector or
+an `and` of it with an immediate. Without such evidence, as when a call, an
+arithmetic write or a junction stops the chain before any branch, the site is
+`JumpTableNoBound`. A count of zero is ambiguous, and a count above
+`MAX_TABLE_ENTRIES` is `JumpTableTooLarge`.
+
+The address table has `count` entries, or `max(index byte) + 1` entries behind
+an index table of `count` bytes. Both tables must be file-backed bytes of the
+jump's section (`JumpTableUnbacked`, `JumpTableTruncated`). When the image has a
+relocation directory, the displacement of the jump, the displacement of the
+index load and every address entry must carry a HIGHLOW relocation, and a
+damaged directory rejects every table (`JumpTableUnrelocated`). The relocation
+index is built once per session and image as session memory. Every entry must
+point into executable code, and no target inside the span may start inside a
+kept instruction, at a failed decode or inside table data
+(`JumpTableTargetInvalid`).
+
+Table bytes become `DataRange`s of the state. In resolution, a kept instruction
+that intersects a range loses unless the table's site is reachable only through
+it, in which case the table is rejected with `JumpTableOverlap` in the next
+recognition. A table that covers its own chain or jump is rejected. Sites that
+share a table base and kind share one range with the largest extent. Any other
+intersecting ranges, including an index table and an address table at the same
+start, reject both tables. A range exists only while its
+table is in the current state.
+
+A confirmed table adds one `EDGE_TABLE_CASE` edge per distinct target in the
+flow, and targets outside the flow become unresolved references of the site. The
+flow keeps a `JumpTable` descriptor per table (site, table, index table, count,
+entries and default target) and its `DataRange`s, but not the value-to-target
+map, which is read again from the image when a consumer needs it. A rejected
+site keeps its reason as an unresolved reference and makes the flow partial
+with `UnresolvedTarget`, or `StructuralConflict` for `JumpTableOverlap`.
+`FlowMetrics` counts kept table sites (also with the option off), confirmed
+tables and recovery rounds.
+
+Rounds charge exploration as usual and charge in advance the resolution arrays,
+the recognizer scan, every re-decoded chain instruction, every table entry, the
+state comparison and every temporary vector. The finish reserve grows with the
+tables of the state. The first round without a table site keeps the resolution
+without structures.
+
+### Exception frames
+
+With `include_exceptions`, Delphi exception frames are a second family of
+structures in the same recovery rounds. The round state holds both families,
+convergence compares the whole state, and the monotonic reduction runs over the
+records of both. Turning the option off leaves construction as without it,
+with no handler recovered and no RTL call marked.
+
+An opening is `push ebp; push H; push fs:[r]; mov fs:[r], esp` with the same
+base register in both `fs` instructions, or the same sequence with absolute
+`fs:[0]` operands, and all four instructions must be kept. A kept `push ebp`
+that starts the bytes of an opening whose other instructions are not kept is
+`ExceptionOpening`. `H` is a stub `jmp rel32` to the routine or to an import
+thunk `jmp dword [slot]` of it, the only stub form found in the Inno Setup
+binaries and packages A, B and C. Parts of the frame placed after the stub
+start at the end of that instruction. The routine is identified by its export
+name, by the name of the import behind the thunk, or by the byte signature of
+the Delphi 2009 to 12 RTL. Names must be decorated
+(`@System@@HandleFinally$qqrv` and the like). A signature is accepted only for
+the complete frame shape below, and an unknown routine is `ExceptionStub`. The
+routine gives the kind.
+
+- `HandleFinally` (finally). The stub is followed by `jmp L` with `L` before
+  `H` and after the opening. The finally body starts at `L` and ends with
+  `ret` at `H - 1` or `pop r; jmp r` at `H - 3`, the terminal. The normal
+  continuation `CONT` is the value of a kept `push CONT` at `L - 5`, or before
+  a kept `jmp L`, preceded by a kept closing (`xor eax, eax; pop edx; pop ecx;
+  pop ecx; mov fs:[eax], edx` or `pop fs:[0]; add esp, 8`). Several values, or
+  none while some candidate is kept, are `FinallyContinuation`. When no
+  candidate is kept because the protected body never reaches its end, the frame
+  keeps the value read at `L - 5` with `FRAME_CONT_UNREACHED` and gets no
+  continuation edge.
+- `HandleAnyException` (except) and `HandleAutoException` (safecall). The
+  handler body starts right after the stub and may not begin with a direct
+  jump back before `H`, which is the shape of a finally stub.
+- `HandleOnException` (`on`). The stub is followed by a count between 1 and
+  `MAX_ON_ENTRIES` and that many pairs of class cell and handler. A zero cell is
+  `else` and is accepted only in the last pair. The table must be file-backed
+  bytes of the stub's section, with every handler in code after the table, and
+  with relocations on every address when the image has a relocation directory.
+  A failure is `ExceptionTable`. The table becomes a `DataKind::ExceptionTable`
+  range.
+
+For every kind the stub comes after the opening, as the finally body does.
+Requiring also the closing and the `jmp` past the handler right before the
+stub was measured on the Inno Setup binaries and packages A, B and C and would
+reject real frames (24 except, 20 `on` and all 50 safecall frames have other
+code there, such as a closing in dead code after the `jmp` or `pop eax; xor
+ebx, ebx` before it), so it is not required.
+
+An `on` table is a data range of the resolution, under the rule of jump
+tables. A kept instruction that intersects it loses unless the opening is
+reachable only through it. Then the frame is rejected with `ExceptionTable` and
+`StructuralConflict` in the next recognition. An `on` table that intersects a
+jump table, or another `on` table with other bytes, rejects both structures. A
+handler or table target inside an `on` table, or a handler target inside a jump
+table, rejects its structure the same way.
+
+Each frame adds one `EDGE_EXC_HANDLER` edge, flagged
+`EDGE_FLAG_REGION_SUMMARY`, from the block that ends with the opening to each
+handler body. The edge summarizes the protected region, whose bounds in
+`ExceptionFrame` are approximate (`FRAME_REGION_APPROX`), as is the parent,
+which comes from the nesting of the regions by address. A finally terminal
+with a continuation gets one `EDGE_EXC_RETURN` edge to `CONT` and is not an
+unresolved indirect branch. The exceptional continuation of a finally body,
+re-raising through the RTL, gets no edge and is never taken as `CONT`. A
+handler target outside the flow or inside a kept instruction becomes an
+unresolved reference of the opening. Frames nested deeper than
+`MAX_FRAME_DEPTH` are rejected with `ExceptionDepth`, which makes the flow
+partial with the resource of the same name.
+
+Calls to `RaiseExcept` and `RaiseAgain` do not return, so their fallthrough is
+not explored and their block carries `BLOCK_NORETURN_CALL`. Calls to
+`DoneExcept` and `TryFinallyExit` only mark their block. Block flags also mark
+openings, handler and finally entries and finally terminals. `FlowMetrics`
+counts opening sites (also with the option off) and recognized frames. Frame
+recognition charges each opening, each `on` entry, each identified call and
+each continuation candidate in advance, and the finish reserve grows with the
+frames of the state. The continuation is read once per finally body, so frames
+that share a body do not multiply the jumps that lead into it.
+
+One finally that follows another costs one more round when the first
+continuation reaches the second opening, so a function with more sequential
+frames than `MAX_RECOVERY_ROUNDS` ends with `RecoveryRounds`.
+
+### States
+
+`Complete` means complete within the enabled scope. Exception handlers when
+`include_exceptions` is off, jump tables when `include_jump_tables` is off and
+the final `stack_pointer_increment` model are not implemented, so a flow that
+reaches only ordinary code is still complete. An unresolved indirect call or
+indirect branch does not make the intraprocedural flow incomplete.
+
+`Complete` therefore does not mean that an address missing from the flow is not
+code of the function. `Flow::exhaustive()` says whether recovery from the entry
+left no successor pending under the hypotheses the CFG models. It requires both
+structure families, a `Complete` status, no trap (`FlowMetrics::traps`, a kept
+`int`, `int3`, `ud2`, `xbegin` or the like), no frame transition of a frame the
+flow does not hold (`FlowMetrics::frame_orphans`), and no unresolved reference
+other than an unresolved call or a direct jump to another function
+(`TargetFunction`). An indirect or far branch, a target outside the span or the
+code, a deferred or overlapping target and a rejected jump table or exception
+frame leave a successor unknown.
+
+The hypotheses are these:
+
+- a call returns unless it calls `RaiseExcept` or `RaiseAgain`, so an unknown
+  routine that does not return makes the flow larger, never smaller;
+- a direct jump to a start with strong metadata leaves the function;
+- the exceptional exit of a finally body, the propagation of an exception and
+  the entry of a handler stub go through the RTL, which the CFG does not model;
+- the entry is not inside the protected region of a frame opened before it.
+
+The last one is checked through the frame transitions that the flow reaches. A
+write through `fs` that is neither the link of a recognized frame nor a closing
+write (`mov fs:[r1], r2` or `pop fs:[0]`) between the opening and the stub of
+one, a `ret` before a `HandleFinally` stub that is not the terminal of a
+recognized frame, and a call to `TryFinallyExit` outside every recognized
+finally frame count as frame orphans. An entry whose paths never leave such a
+region normally, because they all raise or exit through `TryFinallyExit`, shows
+no transition and is not told apart. A frame opened by a called routine counts
+as one the flow does not hold, so a Delphi constructor that unlinks the frame of
+`ClassCreate` with `pop fs:[0]` is never exhaustive. A finally body with no
+`ret` or `pop r; jmp r` right before its stub leaves the continuation unknown
+(`FinallyContinuation`), which is not the unreached continuation of a body that
+always raises. An exhaustive flow therefore says nothing about other functions.
+It does not prove that an absent address is data, that no other function holds
+it, that every function of the image was recovered, or that exceptional
+execution is fully described.
+
+`FlowOptions::LOCATE` is the profile of the location queries, shared so they
+reuse the same cached flows. It has the default limits and recovers exception
+handlers and jump tables. A function with more sequential finally frames than
+`MAX_RECOVERY_ROUNDS` is therefore partial in this profile and complete
+without it. `FlowOptions::default()` keeps both families off.
+
+`Partial` carries a reason, either a resource or a structural cause. Resources
+keep the CFG's own quotas apart from the parent's. `SessionWork`, `FlowWork`,
+`Redecode`, `TempMemory`, `RetainedMemory`, `LiveMemory` (total live),
+`SingleFlow`, `Span`, `Instructions`, `Blocks` and `Edges` belong to the CFG, and
+`ParentWork` and `ParentMemory` mean that the parent `Budget` refused a charge.
+Structural causes are `InvalidInstruction`, `StructuralConflict` and
+`UnresolvedTarget`. The first decoding stop wins, then structural causes in
+address order. `Failed` is reserved for an invalid start, image mismatch or
+internal inconsistency. `SessionMismatch` rejects a cache bound to a different
+budget session. A quota failure never surfaces as an error. It becomes a partial
+flow, also for a cache query. When one charge exceeds several work quotas, the
+reason follows the order `SessionWork`, `FlowWork`, `Redecode`, both in the
+check before a charge and in the record after it.
+
+### Location queries
+
+`locate::Locator` groups the `PeView`, `ExportTable`, `ImportTable`,
+`ClassIndex` and `CodeIndex` of one image and fails with `Malformed("image
+identity mismatch")` if any of them comes from another image. It derives once,
+under the session `Budget`, the list of exports that may name code.
+
+- `place` classifies an address as outside the image, in the headers, in no
+  section, in data, in code with or without file bytes, or as known data in
+  the executable extent, with a few binary searches and no flow. Only
+  file-backed code goes further, so an address in data, in the headers,
+  without file bytes or proven to be data never builds a flow.
+- Known data (`Place::KnownData`) needs metadata that delimits it. Every
+  export at the address classified as data (resourcestrings, VMTs, RTTI) and
+  a VMT start prove their own address, never the bytes after it, whose extent
+  no metadata gives. An import slot proves its four bytes. Code evidence at
+  the same address, an index start (call target, prologue, VMT slot or code
+  export) or an export not classified as data, conflicts with the proof, and
+  the address stays code for the flows to answer.
+- `exports_around` gives the nearest exports before and after an address,
+  leaving out exports classified as data (resourcestrings, VMTs, RTTI) and
+  exports outside the executable extent.
+- `symbols_at` visits the exports of any kind, the index start, the VMT, the
+  import slot and the import thunk (`jmp dword [slot]` read at the address)
+  that sit at an address. `call_target_name` prefers an export and falls back
+  to an import thunk. Both reuse the existing indexes. Published methods are
+  reported through the `PUBLISHED_METHOD` evidence of the start, without a
+  reverse index of method names.
+- `decoded_at`, `decoded_at_many`, `owner_of`, `owner_of_many` and `describe`
+  read flows.
+
+The candidates of a code address are at most four index starts at or before it,
+in its section and less than `FLOW_LIMIT` bytes before it. Every candidate flow
+is built with `FlowOptions::LOCATE`, and the block that covers the address is
+re-decoded as a boundary query. Every candidate is always examined, so an answer
+depends only on the address. It does not depend on the cache, on the order of a
+batch or on the other addresses of a batch. A batch fetches each distinct
+candidate flow once and walks each block once per flow for all its addresses,
+so it only reduces work. A batch needs at most `MAX_BATCH_FLOWS` (1 024)
+distinct candidate flows. In ascending address order, an address whose new
+candidate flows would pass the ceiling is answered `Budget(BatchFlows)` before
+any flow is built, and a later address that needs fewer new flows, or none,
+still goes ahead.
+
+The answers belong to the caller. Before any other work, their memory is
+charged to the parent `Budget`, with the work of placing every address twice
+(once to plan it and once to answer it from its place alone). When the parent
+refuses either charge, the query or batch fails with
+`CfgError::Exhausted(ParentMemory)` or `Exhausted(ParentWork)` and answers
+nothing, and a single query, which is a batch of one, fails the same way. Past
+that point a batch never fails for a quota. Its working memory is reserved as
+temporary CFG memory in two parts, the order and slot of every requested
+address (8 bytes each) and, once the batch is sorted, the planning of every
+distinct address, so repeated addresses are planned once. Both sorts are
+charged before they run. When a reservation or a sort charge does not fit,
+every code address is answered `Budget` and every other address `NotCode`, as
+a single query with the same quota would answer, and the working memory is
+released after every working buffer is dropped.
+
+A flow answers for its instructions only as far as its status allows. A flow
+that is `Complete` or partial by `UnresolvedTarget` is reliable. A flow stopped
+by a quota of its own (`Instructions`, `Blocks`, `Edges`, `Span`, `FlowWork`,
+`SingleFlow`, `RecoveryRounds`, `ExceptionDepth`) is reliable only when its
+start has strong metadata (an exported function name or a published method). A
+flow with an invalid instruction or a structural conflict, in its status or in
+any unresolved reference, is not reliable alone, because the status keeps only
+the first cause. Strong metadata at the start does not make the other boundaries
+of such a flow reliable. A flow stopped by a quota shared with the rest of the
+session (session or parent work, parent, temporary, retained or live memory, or
+`Redecode`) depends on what ran before it, so it turns the answer into `Budget`,
+as does a re-decode or a query charge that does not fit. Exhaustion is never
+reported as another answer. A full cache evicts older entries when a finished
+candidate flow does not fit the retained quota, so for a flow that completes or
+is partial for a structural reason, the cache content does not change the
+answer while the quota holds the administration already allocated and the
+flow. Below that, or when leases or the eviction work leave no room, the answer
+is `Budget(Cfg(RetainedMemory))`, never another one. A flow stopped by one of
+its own quotas (blocks, instructions, edges, recovery rounds or `FlowWork`)
+does not evict, so with a full cache it also becomes that answer.
+
+The candidate flows recover exception handlers and jump tables, so handler
+bodies, finally bodies, `on` handlers and case targets are covered like any
+other instruction. An address in the table data that a flow recognized (an
+address table, the index table of a two-level table or an `on` table) is
+covered by that flow as data.
+
+`decoded_at` answers `Start` or `Inside` from the nearest reliable covering
+flow when no candidate disagrees, `Data` when that flow holds the address in
+table data it recognized, `Conflict` with the first two disagreeing
+observations (a start in one flow and an interior, another instruction or
+table data in another, reliable or not), `Insufficient` when only unreliable
+flows cover the address, `Budget` and `NotCode`. When no candidate covers the
+address, the answer is `Absent` only if the candidates are every index start
+of the section within the span, every candidate is reliable and exhaustive and
+none of them leaves the address in code it knows of but does not explore (the gap after a call that does not return, an unreached finally
+continuation or the stub of a recognized frame, which only the RTL enters).
+Otherwise it is `NotRecovered`. `Absent` is an answer about the examined flows.
+It does not prove that the address is data, that a function whose start is not
+one of the candidates does not hold it, or that the address is dead, and
+`owner_of` never names an owner from it. `Data` is data for that flow only,
+not a proof like `Place::KnownData`. Every positive answer carries the
+`FlowKey`, the start evidence, the status and the exhaustiveness of the flow
+behind it. `owner_of` counts table data as covered and ranks reliable covering
+flows by the strength of their start (exported function or published method,
+then VMT slot or unclassified export, then call target, prologue or section
+start) before distance, so a weak start never wins over a stronger one that
+covers the address. When the strongest covering flow is not reliable, the
+answer is `Insufficient` with its observation, even if a weaker reliable flow
+covers the address. Within the winning strength, the nearest start wins when
+all agree and the answer is `Ambiguous` otherwise. `NotRecovered` names the
+nearest candidate start, which is not checked to reach the address.
+
+Every positive answer also carries `Via::overlap_resolution`. `LocatorTables`
+holds what `Locator::new` derives from the exports, and `Locator::from_tables`
+groups the indexes of an image with tables already derived for it, without
+work, so a session builds that part once.
+
+### Claims
+
+`claim::AddressClaim` is what a command may present about an address, and the
+`claim` module is the only place that decides what the evidence of the
+Locator allows. `Locator::claims_many`, `branch_claims_many` and
+`operand_claims_many` answer it in batches, like `owner_of_many` and
+`decoded_at_many`, from the same planned candidates. A claim has two
+independent axes. The site axis (`SiteClaim` or `OperandClaim`, below) says
+what lies at the address, `OwnerClaim` which start holds it and how strongly
+that start is the function. A positive answer on one axis never waits for
+the other, and not proving that an owner is exclusive never erases the
+evidence that it reaches the address.
+
+Only an exact flow gives positive evidence. It is `Complete`, with an
+`Exact` overlap resolution, reliable for the Locator, and with every path it took
+followed. A flow stopped by a quota of its own or by recovery rounds, a flow
+of the greedy fallback, a failed flow, a flow with a structural conflict or an
+invalid instruction, and a flow with a path left open (an unresolved jump
+with an unknown target, a branch into another instruction or a rejected
+overlap, an unsettled structure, `claim::opens`) are weak. A weak flow never
+reaches an owner, confirms a site or drops one, but it counts against a claim.
+Only a tail jump to another function, a far branch, a target outside
+file-backed code or outside the image and an invalid instruction end a path,
+and an unresolved call, which returns to the next instruction, leaves none
+open.
+
+What every examined candidate says about the address is gathered first and
+decided together. A candidate holds the address in a block, in table data it
+recognized, or in the stub of an exception frame it recognized. A stub is
+structural evidence, not reach, since the flow pushes the stub start as a handler
+address and does not decode the stub. The owner of an address in the stub
+is linked to the frame (`Link::FrameStub`, against `Link::Flow` for an
+address that a block or table of the flow holds). At the stub start, the
+Locator decodes the first instruction under the re-decode quota, and the site
+is confirmed (`SiteProof::FrameStub`, against `SiteProof::Flow`) only when
+an exact flow recognized the frame and a direct near `jmp` or `call` decodes
+there to the target that a branch scan read (`Analysis::branch_claims`).
+That check compares the decoding with the target of the query, which read
+the same bytes, so it proves that the instruction at the stub start is that
+branch, not that a path reaches it. `Analysis::claims`, which has no target,
+never confirms a stub start (`StubCheck::TargetUnchecked`). No other address
+of a stub is confirmed by it. When the quota refuses that decoding, the owner keeps
+its link to the frame, the site stays unverified (`StubCheck::Undecoded`) and
+the claim keeps the refusal, while `owner_of` and `decoded_at` answer `Budget`.
+
+Owner levels. `Exclusive` when the strongest start whose exact flow holds the
+address has every examined competitor of at least its strength excluded, and
+the window left no start out. `Reached` when the start holds the address with
+exact evidence but exclusivity is unknown, with the first `Gap` (a competitor
+not analyzed, an unsettled competitor, a competitor that is not exhaustive or
+knows of code there that it does not explore, the window, or a stronger start
+that holds the address with a weak flow). `Conflict` when two candidates of the winning strength hold
+the address, with how many of the two hold it with exact evidence, since a
+broken flow that reaches the address is no less a sign of another owner.
+`Probable` when only weak flows hold it, with the weakness, the candidates
+examined and why the search stopped. `NotRecovered` when no candidate holds
+it, with the nearest start, not checked to reach it. `NotAnalyzed` when a
+quota stopped the work before any exact evidence, and `NotCode` outside
+file-backed code.
+
+Exclusivity is relative. The competitors are the starts of the `CodeIndex`
+before the address in its section within `FlowOptions::LOCATE.max_span`
+(256 KiB), the farthest a flow reaches. A function whose start is not in the
+index is never excluded. The Locator examines the nearest `MAX_CANDIDATES`
+starts, so whenever the window left a start of the section out within the
+span, exclusivity stays unknown, whatever the strength of that start, since
+its flow could jump over the examined ones. Only starts with evidence at
+least as strong as the owner compete (`Strength`), and a competitor is
+excluded only when its flow does not hold the address and is settled,
+reliable and exhaustive (`Flow::exhaustive`, the same requirement as
+`DecodedAt::Absent`), or when its start decodes nothing. A trap, a frame
+transition of a frame the flow does not hold and a branch left unresolved
+other than a call or a tail jump leave a successor unmodeled, so such a flow
+excludes nothing (`Gap::NotExhaustive`), and neither does a flow that knows
+of code at the address without exploring it (`Gap::Unexplored`). No
+contiguity of functions is assumed. `OwnerClaim::exclusion_request` and
+`SiteClaim::exclusion_request` describe what an on-demand proof would have to
+examine when only unexamined or unsettled starts keep a claim unproven, and
+`Exclusion::OnDemand` is reserved for that proof. No claim produces it yet.
+
+The site axis depends on what a scan found. A branch, or any site where an
+instruction must start, gets a `SiteClaim`. The operand of a reference to data
+(the address of a literal inside `mov eax, imm32`, for one) lies inside the
+instruction that reads it by construction, so `Analysis::operand_claims` gives
+an `OperandClaim` instead. It is `Confirmed` with the start, length and field
+(`OperandField::Immediate` or `Displacement`) of the instruction of an exact
+flow whose field at the site encodes the target of the query, and no exact
+flow reading the site otherwise. The field is the one whose offset and size
+the decoder read (`Instruction::fields`), so a byte after the displacement
+that is not an immediate operand (the 3DNow! suffix, the VEX `is4` register)
+or a displacement shorter than four bytes never moves it. Otherwise it is
+`Unverified` with an `OperandDoubt` (a reading that does not encode the
+target, a conflict, only weak flows, a stub or no coverage), and an operand
+site is never dropped.
+
+Site levels. `Confirmed` when an exact flow starts an instruction there, or
+the checked stub start, and no exact flow holds it inside an instruction or
+table, with the candidate whose weak flow disagrees, if any. Dropping needs
+more. `InsideInstruction` and `InsideData`, the only states that may drop a
+scan candidate, need an exact flow that holds the site inside an instruction
+or table, every other examined candidate of any strength either holding the
+site the same way with an exact flow or excluded as for owners, every one
+analyzed, no flow of any quality that starts an instruction
+there, holds the site in a recognized stub or knows of code there that it
+does not explore, and no start left out of the window. Every other site is
+kept as `Unverified` with its `SiteDoubt`. The doubt is a site probably
+inside, with the instruction or table that holds it (`within`) and the gap
+that kept the omission unproven, a conflict between a
+start reading (a flow or a stub start, of any quality) and an exact inside
+reading or between two exact instructions, only weak flows, a stub that does
+not confirm it (`StubCheck`), or no coverage. `NotAnalyzed` and `NotCode` as for owners.
+
+A quota that refused the address or any of its candidates is kept in
+`AddressClaim::refusal`, whatever the axes say, and the batches stop there.
+Positive evidence that the address already had stays in the claim, with the
+refusal as the gap that kept the rest unproven. A quota that only weakened the
+flow of an examined candidate (`flow_work`, `single_flow_bytes`, or the greedy
+fallback after the exact resolution ran out of work) is kept apart in
+`AddressClaim::weakened`. That flow counts as any weak flow, and a command
+whose answer must not change with the budget reads the mark. The structural
+limits of a flow (instructions, blocks, edges, span, recovery rounds,
+exception depth) do not depend on the budget and leave no mark.
+
+### Analysis session
+
+`analysis::Analysis` holds what the commands of one image share, the
+exports, imports, classes, code index, reference index, string literal
+catalog, Locator tables, CFG session and flow cache, and builds each part the
+first time a query needs it, at the same charge as building it by hand.
+`Analysis::builds` counts the builds, so a test can show that a query built
+nothing it does not use. The CFG session opens at the first flow query with
+`CfgLimits::for_budget` of what the parent has left, unless the session was
+created with explicit limits, and every flow query of the analysis shares its
+cache. The session never hands out the raw Locator. Besides the claims, it
+answers `place`, `exports_around`, `symbols_at` and `call_target_name`, which
+state nothing about owners or instructions, and a test fails if
+`commands.rs` reads the raw `Owner` or `DecodedAt` answers.
+
+`claims`, `branch_claims`, `operand_claims` and `owner_claims` (the owner
+axis alone, which keeps less memory per address) apply the batch policy of
+whole-binary consumers. An empty query builds and charges nothing. Otherwise
+the two sorts and the linear passes over the queries are charged before any
+flow, with the memory that the query keeps, the claims in the order of the
+input, the order, the distinct queries with their claims and one buffer of at
+most `CLAIM_BATCH` answers that every batch reuses. Per query that is the size
+of two claims, 4 bytes of order and the query itself (8 bytes for an address,
+16 for a branch or operand site). On 64-bit targets that is 236 bytes for
+`claims`, 244 for `branch_claims`, 212 for `operand_claims` and 108 for
+`owner_claims`, and the buffer is fixed at 128 answers (14 KiB, or 12 KiB for
+`operand_claims`). The
+queries are deduplicated and sorted, then
+asked in batches of `CLAIM_BATCH` (128) in ascending order. The first batch
+with a query whose claim has a refusal, or that the parent refused as a
+whole, is the last one asked, its answers are kept, and every later query is
+`NotAnalyzed` with that quota, or `NotCode` outside file-backed code. When
+the parent cannot pay for placing the addresses of a batch that is not asked,
+they are `NotAnalyzed` by `ParentWork`, and the first refusal keeps the quota
+that stopped the batches. The claims return in the order of the input, so
+they depend on the set of queries, the budget and the batch size, never on
+order or repetition. `Attribution` counts the claims of the distinct queries
+on both axes by level, with exclusive and reached owners and confirmed sites
+apart by link (`ByLink`, the CFG against only the stub of a frame), and keeps
+the first refusal. `WorkSummary` joins it
+with an `Enumeration`, which tells a complete scan for sites from one that a
+quota stopped, after its last examined address or before its first one, so
+the stderr summary of a command never reads an interrupted enumeration as
+complete. It writes the owner line and, for a command that confirms or drops
+scan candidates, the site line.
+
+`str` is the first command on the session (see "Reference index, str and
+flags"). The commands that need flows start on it, as `calls` and `case` do.
+
+### case
+
+`case FILE ADDR...` prints the value to target map of each `jmp dword
+[reg*4 + table]`, in the format of the Python reference. One `Analysis` asks
+the claims of the distinct addresses together, then reads them in ascending
+order and fetches the flow of each owner once for all its addresses, so the
+answers depend on the set of addresses and the budget, not on their order.
+
+- An owner that holds the jump with an exact flow gives the table that its
+  flow recognized (`Flow::jump_tables`, with `chain_rva` and `selector`).
+  Only an `Exclusive` owner prints it without a qualifier. A `Reached` owner
+  is not proven exclusive, so another start may reach the jump, possibly
+  past the bound, and the map carries the line
+  `evidence: reached from 0x..., not proven exclusive (...)` with the gap of
+  the claim, which is either evidence against the owner (a stronger start
+  holds it with a weak flow, a competitor is not exhaustive or knows of code
+  there that it does not explore) or a start that was not examined (the
+  search window, an unsettled competitor). A weak owner (partial, greedy, unreliable or with a
+  path left open) gives its table under `evidence: flow is partial`.
+- A table that the flow refuses prints its reason and no target. `NoBound`
+  uses the line of the Python reference. A weak flow proves no refusal
+  either, so its refusal keeps the line `evidence: flow is partial`. Every
+  refused table leaves its targets unfollowed, so the flow that holds it is
+  weak at least by that open path, and the line names it. A selector changed after its bound
+  (`FillChar` and `Move` in the RTL) is refused, where the Python reference
+  prints a map that the jump does not follow.
+- Two owners of the same strength print `owners disagree (0x... or 0x...)`,
+  since the claim does not resolve a conflict and the bytes before the jump
+  cannot see the entry of either flow.
+- Without a recovered flow, straight runs decoded from 1 to 0x40 bytes before the jump give the map only when the
+  nearest run with a bound is not contradicted by another run that decodes the
+  same comparison, and its tables pass the checks of a recognized table. The
+  map is labelled `evidence: unanchored`, and the arithmetic keeps the
+  qualifier of the Python reference.
+- The arithmetic on the selector is read from the block of the comparison.
+  When the comparison starts a block that a step on the selector falls into,
+  it is unknown. When the steps are all `add reg, imm` on a 32-bit selector
+  right after a load of the selector in the same block, the Pascal labels are
+  printed with the slot in parentheses.
+- A target that the flow keeps outside its span is marked `(outside the flow
+  span)`. A mask bound prints the mask and no default.
+
+Each address gets one answer and the exit status stays 0. An address outside
+file-backed code, inside an instruction or table data of a flow, or stopped by
+a quota has its own line. The budget never decides an answer. When a quota
+stopped the work for an address, refused one of its candidates or weakened
+the flow of one (`AddressClaim::weakened`), it is `not analyzed (work
+budget)`, so a smaller quota of any kind only turns answers into that line. A quota leaves every later address `not analyzed
+(work budget)` and writes one summary line on stderr. A malformed address is
+a usage error with exit 2, where the Python reference ends with a traceback.
+A hexadecimal address is always read as an address. A far `jmp` (which Capstone
+names `ljmp`) prints the `no jump at` line of the Python reference unless an
+exact flow starts an instruction there, since nothing else shows that its
+bytes are code.
+
+### Fingerprints
+
+`bpl-xref fingerprint FILE ADDR...` prints `v2:DIGEST  0xADDRESS[ NAME]` for
+each function, from `fingerprint::Fingerprinter` over one `Analysis`. The
+digest is the SHA-256 of the line `bpl-xref fingerprint v2` followed by one
+line per instruction, joined by `\n`. The lines are the Capstone text of the
+compatibility renderer with each hexadecimal value inside the image replaced
+by the rules of the Python command, in this order. Inside the function it
+becomes the distance from the start (`+0x1c`), then the export or import
+name (`ord7` for an ordinal), then the `repr` of a string literal with an
+`Assert` source path cut to the file name, and otherwise `address`. The domain line keeps a version 2 digest apart from
+the Python digest (version 1); without it, the text of a function whose
+instructions are the same in both walkers hashes to the Python digest, as
+long as the renderer matches Capstone on them, which the corpus confirms and
+the forms listed under the renderer do not. The
+other output lines are those of the Python command, and an unknown name
+exits with status 1 after the lines before it.
+
+The instructions are those of the `FlowOptions::LOCATE` flow, read block by
+block with `visit_block`, plus the stub of each exception frame that the
+flow recognized (the `jmp` to the RTL handler and the direct `jmp` after it),
+in address order. Code after a call that does not return is not part of the
+flow, so two functions that differ only there have the same digest, where
+the Python walker, which decodes those bytes, separates them.
+
+Only an exact flow gets a digest, under the rule of the claims
+(`claim::flow_doubt`). It is complete, from the exact overlap resolution,
+reliable and with every path followed. Any other flow prints
+`0xADDRESS: partial: REASON` instead of a digest, and a refused shared quota
+prints `partial: not analyzed (work budget RESOURCE)` as its reason, with
+`ParentWork` and `ParentMemory` for the work and memory of the parent budget.
+Any other limit of the parent prints `partial: not analyzed (limit NAME)`. A digest
+therefore never depends on the budget, only whether there is one.
+
+With `--depth N`, a direct near call to a function in code without a name
+becomes `function DIGEST`, the fingerprint of the callee at depth `N - 1`,
+and a byte read through `byte ptr [e..]` outside the code becomes `bytes HEX`,
+its first 64 bytes. A call back into the chain of callers is `function
+recursion K`, `K` the position in the chain, 0 for the queried function. A
+callee without a digest makes its callers partial, with
+`partial: callee 0xADDRESS REASON` for the deepest such function on the first
+failing path in address order, where Python writes `function ?` and still
+hashes. A depth above the longest chain of distinct unnamed callees gives
+the same fingerprints as any larger one, and a depth above `u32::MAX` reads
+as `u32::MAX`. A negative depth is a usage error, where Python never reaches
+depth 0 and so expands until a cycle, which a large `N` does too. The value of a
+function depends on its depth and on the ancestors that it can reach again
+within that depth, so the results are kept by `(f, d, chain ∩ R(f, d))`, with
+the positions of those ancestors, and the answer does not depend on the order
+of the queries. The evaluation uses an explicit stack. Its work grows with the
+distinct functions and keys reached, not with the paths, and the parent pays
+for the summaries, the reach sets and the memo, about 100 bytes per entry plus
+8 to 24 per address it keeps, and for each open frame, its stack entry and
+the tokens of its callees. The scan of the chain for a recursion and the
+search of the ancestors in a reach set are charged by the length of the
+chain before they run. The summary of a function reads the calls that its
+flow keeps, so every function is decoded once, by the hashing pass.
+
+### Local dataflow
+
+`dataflow::analyse` computes, for one flow already built, the value of each
+register at the entry of every block, and `Solution::state_before` the
+values before one instruction. No command uses it yet. A value is a constant,
+the entry value of a register plus a delta (for ESP, a frame address), an
+incoming stack argument plus a delta, some value that one load or one call
+gave (`Origin`, which says whether it may be a frame address), a set of two
+to four of those atoms, known bits, any value that is not a frame address
+(`Top`), or any value (`TopF`). Partial writes keep the other bits. At a loop
+head a set or known bits become `Top`, which bounds the iterations, and a
+frame address joined with any other value becomes `TopF`, so it never loses
+its origin through arithmetic or through use as a base or an index.
+
+The state also follows the stack positions of the flow, the dwords at the
+offsets from the entry ESP that its accesses name (at most 128), found by a
+first fixed point without them and then solved with them, when there are
+any. A store through a frame address replaces the position it covers or
+makes the positions it may reach unknown. A frame address stored where no
+position follows it, given to a callee or left in arguments that the
+positions do not cover makes the frame escape. A callee receives the
+arguments it removes, and one that removes none or an unknown amount, whose
+arguments the convention does not bound, receives every position above ESP.
+The bound `[ESP, ESP+n)` of one that removes `n > 0` bytes holds under the
+hypothesis that `n` is the real count, which the body, a row of the table or
+a decorated name gives (`stack_hypotheses` when not proven). A wrong `n`
+from an incomplete signature leaves a frame address the callee reads above
+it untracked, so the escape stays off and a later store through a pointer
+from memory keeps a position it could change, under the hypotheses of the
+count that the stack pointer after the call carries but not those of the
+positions.
+After an escape a store through an unknown pointer may reach any position
+and a load from memory may give a frame address. Before an escape a store
+through a pointer that is not a frame address keeps the locals, and keeps
+the incoming arguments under `NoAlias`. Positions left below ESP become unknown, and an exception handler
+starts with every register and position `TopF` and the escape on. The finally
+body of a try/finally keeps the frame pointer that its frame saved, under
+`EbpHandler`, when `CallEffects::handler_ebp` gives the evidence of
+H-EBP-HANDLER and the block of the edge holds the `push ebp` of the frame.
+
+Each value lists the hypotheses it used, from the `CallEffects` of each call
+(the convention, a proof by the body under the convention, or a measure of
+the RTL) and `NoAlias`, and `Solution::hypotheses` unites them over every
+point. A value made unknown keeps its hypotheses and takes those of the
+operands that made it so, so every transfer is monotone with the hypotheses
+compared as sets. A call that may not return adds none; it marks the points
+reached only if it returns, whose reach depends on `Returns`. The result is
+`Exact` only for
+a flow that every claim may use (`claim::flow_doubt`), built with exception
+frames and jump tables, without frame orphans or traps, and whose final
+states agree on the stack pointer; a weak flow is `Degraded` with its cause,
+and a quota gives `Incomplete` with no state. The work is charged to the
+session before it runs and is bounded per analysis of a flow, both phases together, by
+`72 * instructions + 4096` units (64 per instruction until the 4B-2, which charged the
+searches, copies and rebuilds of the positions, proportional to their number, and
+recalibrated it), and the entry states, the positions and the
+sets by `96 * instructions + 4096` bytes, both reported as
+`CfgResource::Dataflow`. Each operation pays its weight, and each search, walk, copy or shift
+of the positions pays before it runs a bound on its work that the transfer computes in
+constant time, one unit per key or listed position, as does the copy of the entry state of a
+block. The ranks of the offsets among the keys, a table of one byte per offset that the keys
+span, turn the search of a key into one read. The flow builds them at once for a span of at
+most 1024 offsets and, up to 4096, once the searches made without them cost what building
+them costs, and their bytes count toward the memory ceiling.
+`examples/dataflow_probe.rs FILE LABEL [SAMPLE]`
+measures the steps, the work and the memory per instruction of every flow,
+counts per exact flow the points with an unknown ESP, the accesses through a
+frame address that no position follows, the values that rest on the
+convention and the losses of the abstraction at loop heads
+(`dataflow::Census`), and checks the fixed point against other visit orders
+and less precise inputs with `dataflow::audit`, whose work is charged to the
+session like the analysis but without the ceilings of the flow. With the effects of `abi` it
+also counts the preservation of every call of an exact flow and, for the registers that a row
+of the table measured kept, whether the body proves them kept too, and how many targets with
+an applied row have no facts of their body, a quota among the refusals (`EffectStats`). A solution
+of a degraded flow is a
+diagnostic, and it and its views say so (`Solution::is_exact`,
+`StateView::is_fact`).
+
+### Value queries
+
+`Analysis::values` answers the value of a location before or after an
+instruction of a function, or after a call (`values::ValueQuery`). The
+location is a register, a part of one (`AL`, `AH`, `AX`), the dword at an
+offset from the entry stack pointer (`Stack`) or the dword at an offset from
+EBP (`Frame`). No command uses it yet. The answer is read only through
+`ValueAnswer::assert`, which gives the value of a `Proven` answer alone, and
+`ValueAnswer::hint`, which gives any value with its evidence. In this version
+only a `Proven` answer has a value.
+
+- `Proven` comes from an exact flow and an exact dataflow that reached the
+  point. Its value is a constant, a number that lands at an address the
+  image classifies (`Symbol`, an import slot, an export, code or data,
+  without a name), an entry value, an incoming argument, an address of the
+  frame in the coordinate of EBP where the frame is proven (`FrameAddr`), one
+  of two to four of those or of the values a load or a call gave (`Set`), the
+  value a load gave (`LoadOf`) or a call left in its result register
+  (`CallResult`), known bits, or `Top` with what is known (not a frame
+  address, the load or the call that gave a value that may be one). `LoadOf`
+  and `CallResult` name where a value comes from, never that two values are
+  equal. It carries the hypotheses of the value (none for the code alone,
+  `RtlMeasured`, `AbiBodyUnderAbi` or `AbiAssumed` from the calls crossed,
+  `NoAlias`, `EbpHandler`), those of EBP for a position of the frame, none
+  for any value (`Top(Any)`), and, apart, the reach hypothesis `Returns` when
+  the point is reached only if a call returns. For the calls crossed it
+  names every kind of evidence the value rests on, never which calls they
+  are, which the answer leaves out on purpose to keep its size.
+- `Degraded` gives the cause of a weak flow or of a stack conflict, without a
+  value.
+- `Incomplete` gives the quota that stopped the flow, the effect of one of its
+  calls, the analysis or the query, without a value.
+- `NotAnalyzed` is a start where no flow begins, a point outside the
+  instructions of the flow or inside one, `After` an instruction that does not
+  go on to the next one alone (a branch, a return), `AfterCall` an instruction
+  that is not a call, a point the dataflow does not reach, a location that is
+  not a register or a part of one, or a position of the frame where the
+  dataflow does not prove that EBP holds `Entry(ESP, c)` (`NoFrame`).
+
+A stack position is what a load of a dword there gives, without hypotheses
+of an address, so the value of the position when its offset is one of the
+keys of the flow, any value otherwise. A position of the frame is the stack
+position at `c` plus its offset where EBP is `Entry(ESP, c)` at the point,
+and its answer also lists the hypotheses of EBP. An address of the frame is
+shown as `FrameAddr` only where EBP rests on no hypothesis that the answer
+does not already list, so the frame coordinate never weakens it, and as
+`Entry` of ESP otherwise. A load or a call whose value may be an address of
+the frame, or a call whose effect does not single out one result register,
+gives `Top` with its site, and a set with such an atom gives `Top`.
+
+Per function, the flow comes from the cache of the session, the targets of its
+calls not prepared yet are prepared with the same cache and session (the flow
+is asked again only when they did that), and one decoding of the flow serves
+the program of the dataflow, the placement of the points and the reading of
+the body of the function, whose registers kept the same program proves with
+the effects of `ConservativeEffects` when the body needs the dataflow. A body
+is kept for its callers only with that proof. The exact solution stays with
+its flow in the cache, so a later query of the function decodes only the
+blocks of its points. A
+quota that refused the effect of one of the calls of a function, before its
+target or while reading its body, makes every answer of the function
+`Incomplete`, since with more budget the call could have another effect. So a
+`Proven` answer never changes with the budget.
+
+The queries are deduplicated, sorted by function and by the address of the
+point, and asked in batches of `VALUE_BATCH` (128). The sorts and the linear
+passes are charged before any flow, with the answers in the order of the
+input, the order and the distinct queries with their answers. A function is
+analysed once, with all its queries, in the batch where they begin, and the
+buffers of its points and of the positions they read are charged as they
+grow. The list of the positions costs a unit per query and per point, each
+read of a position the search of the keys and of the positions its state
+lists, and each answer, before it is formed, a unit, the classification of
+each of its numbers by the image and the search of the result register of
+each call it names, and a part of a register the known bits of a set.
+A function that a quota
+refused is refused again with that quota by every later query of the session,
+without any work, so a repeated query repeats its refusals. A cumulative quota
+of the session (`SessionWork`, `ParentWork`, `ParentMemory`, `Redecode`), which
+never comes back once spent, ends the batches of the query after the one that
+it refused, so the answers of its last function in later batches are replaced.
+The functions after it in that batch are still asked, and a refusal of one of
+them is not kept, as for the later batches, since its quota stays spent and
+the parent would pay for an entry per function. A later query is asked again,
+and a spent quota refuses its functions only as their work reaches it. The memory of the session comes back when a flow
+leaves, and the quotas of one flow (`FlowWork`, the ceiling of the dataflow)
+start again with the next flow, so they refuse the queries of their function
+alone. The effects keep the policy of their preparation (Call effects), with
+the same classes of quotas. A body refused by the memory or by a quota of its
+flow leaves the callers of that target alone `Incomplete`, and a cumulative
+quota that stops the preparation leaves the calls not prepared yet without an
+effect, and their functions `Incomplete`.
+`Analysis::value_stats` and
+`Analysis::effect_stats` count the work of each phase and the reuse of flows,
+solutions and bodies.
+`examples/values_probe.rs FILE LABEL integral|limits [SAMPLE]` asks the ESP
+before every block and before and after every call of every indexed start.
+With `BPL_XREF_EXTRA=1` it also asks, at each call, EAX after it and AL, the
+frame position 8 and the stack position -4 before it, and with
+`BPL_XREF_VCALLS=FILE` the base register of each call through `[reg+disp]`.
+
+### Measurements
+
+The probe builds real flows and reports budget and cache counters:
+
+```sh
+cargo run --release --example cfg_probe -- build FILE 200
+cargo run --release --example cfg_probe -- alternate FILE 40 4
+cargo run --release --example cfg_probe -- dump FILE 0 0xSTART,0xSTART
+BPL_XREF_CFG_TABLES=1 cargo run --release --example cfg_probe -- tables FILE 1000000
+BPL_XREF_CFG_TABLES=1 cargo run --release --example cfg_probe -- cover FILE 0 0xADDRESS
+BPL_XREF_CFG_EXCEPTIONS=1 cargo run --release --example cfg_probe -- frames FILE 1000000
+BPL_XREF_CFG_LOCATE=1 cargo run --release --example cfg_probe -- exhaustive FILE 1000000
+```
+
+`BPL_XREF_CFG_TABLES=1` enables `include_jump_tables`, `tables` prints one line
+per table site, `BPL_XREF_CFG_EXCEPTIONS=1` enables `include_exceptions`,
+`frames` prints one line per recognized frame and per rejected opening, and
+`cover` builds the flow of the closest indexed start below each address.
+`BPL_XREF_CFG_LOCATE=1` builds with `FlowOptions::LOCATE`, and `exhaustive`
+prints whether each flow is exhaustive and every cause that keeps it from
+being so. `BPL_XREF_CFG_ALL_STARTS=1` uses every indexed start instead of the
+metadata starts, and `BPL_XREF_CFG_SESSION_WORK` raises the session quota for
+whole-image sweeps.
+
+On package B, 200 metadata flows took 10.1 ms, 328 KiB peak live
+memory and 2.9 MiB cumulative allocations. Package A took 3.4 ms,
+82 KiB peak and 0.9 MiB cumulative. All 400 flows were complete. Alternating over
+2 000 flows for five rounds with a 32-entry cache keeps retained memory between
+17 and 30 KiB at the end. These caps are initial values to be validated on wider
+corpora, not proven ceilings.
+
+The location probe prints the answers for a list of hexadecimal addresses, one
+session per chunk, counts the work of batches against single queries, and
+answers single queries in order in one session:
+
+```sh
+cargo run --release --example locate_probe -- query FILE ADDRESSES 200
+cargo run --release --example locate_probe -- bench FILE ADDRESSES
+cargo run --release --example locate_probe -- session FILE ADDRESSES
+```
+
+The cost of a location query is the construction of its candidate flows, not the
+re-decoding. On the Inno Setup 6.4.3 compiler DLL, with enlarged limits, 250
+random code addresses cost 11.3 M work units and 735 flow builds as one batch,
+against 21.6 M and 884 builds as single queries sharing one cache, with the same
+1 321 re-decoded instructions. Recovering handlers and jump tables raised these
+from 10.3 M and 14.1 M. With the default limits, single queries of 1 000
+addresses in one session answer `Budget` for 884 of them. In one session of
+single queries with the default limits, the parent memory refuses the answers
+after 729 of 1 009 addresses of Inno Setup 5.5.8 and 780 of 1 012 of ISCC 7.1.1,
+where the profile without structures answered all of them. A candidate start
+that falls in data inside the code section can cost millions of units by itself
+(one flow of that DLL costs 6.6 M), so a consumer that locates many addresses
+must split them over sessions, as for full sweeps. With every candidate flow
+already in the cache, a single query costs 64 work units per re-decoded
+instruction plus 66 to 160 units for the plan and the cache lookups (194 to
+2 690 units in all on the synthetic image of the tests). Its answer (144 bytes)
+belongs to the consumer and is charged to the parent each time, while its
+working memory (about 480 bytes) reuses the charge the session already paid. Each candidate flow also
+costs one unit per unresolved reference for its reliability and, before
+`Flow::exhaustive` runs, `Flow::exhaustive_work`, one binary search over its
+calls per unresolved reference. An address outside the blocks of a flow costs a
+binary search over its data ranges, one over its blocks and one unit per
+exception frame, charged before they run.

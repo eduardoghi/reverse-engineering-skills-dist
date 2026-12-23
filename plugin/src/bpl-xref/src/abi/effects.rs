@@ -1,0 +1,1245 @@
+//! Effect of a call with the source of each field, and the [`CallEffects`] of the dataflow.
+//!
+//! Sources. A row of the RTL table that applies (`rtl_table`), the body of a local callee with an
+//! exact flow (`body`), the decorated name of the callee (`signature`) and the register
+//! convention alone. The default destroys EAX, ECX and EDX, gives the result
+//! in EAX, keeps EBX, ESI, EDI and EBP only under the convention, leaves the stack unknown and
+//! says the call may not return, as `ConservativeEffects` does.
+//!
+//! Per field. Two names at one address give the join of their stacks, and two proofs that
+//! disagree leave the field unknown and count a conflict, the least upper bound `Fields::join`
+//! computes for whole effects. A proof by the body or a measurement of the table is never set
+//! aside for the name or the convention:
+//!
+//! - stack. The body, then the table, then an exact count of the name. Normal returns of the
+//!   body that disagree, or the body and the table disagreeing, give an unknown stack. A `ret`
+//!   of the body also contradicts the table or the name when the body has tails and proves no
+//!   count. A name that does not admit the count of the body or the table, exact or as a range,
+//!   is overruled and the conflict is counted. A count from the table carries `RtlMeasured`,
+//!   from the body nothing, from the name `AbiAssumed`.
+//! - flow. `NoReturn` only from the body (`body::BodyFacts::no_return`). Nothing here proves
+//!   that a call returns, so `Returns` is never given.
+//! - registers. EBX, ESI, EDI or EBP that the body or the table shows written while the routine
+//!   cannot give its entry value back (`body::BodyFacts::unrestored`) is destroyed. Otherwise a
+//!   table row that measured it kept gives `Preservation::Measured`, unless the body and the
+//!   row disagree on the stack or the returns of the body disagree, which shows the flow in the
+//!   image is not the measured one. The row comes first, as the table does among the sources
+//!   of the plan. Then a register the body proves kept with no hypothesis
+//!   (`body::BodyFacts::kept`) gives `Preservation::BodyProven`, and one it proves kept under
+//!   the convention for its calls (`kept_under_abi`) gives `Preservation::BodyProvenUnderAbi`.
+//!   The rest is `Assumed`. [`EffectStats`] counts the registers a row measured kept that the
+//!   body also proves kept, those it does not prove, and those where the two disagree.
+//! - result. Always EAX. No source states that a routine has no result.
+//!
+//! The work of a callee (its flow, the reading of its body, its name, the bytes of a table row)
+//! is done by [`EffectCache::prepare`] under a budget, once per target, before the dataflow
+//! asks [`CallEffects::effect`], which takes no budget. A body that the analysis of the callee
+//! itself already read ([`EffectCache::keep_body`]) is not read again. A refusal is classed by
+//! how its quota counts ([`crate::cfg::QuotaKind`]). The first cumulative quota that refuses a
+//! charge of `prepare` (the work of the session or of the parent, the re-decode work, the memory
+//! of the parent) ends it, and every target not yet prepared then keeps the default with that
+//! quota as its cause. A quota of one flow, or of the live memory, refuses the body of that
+//! target only (`BodyRefusal::Exhausted` with the quota). Any effect that a quota refused has
+//! the default fields and summary ([`CallEffect::summary`]), whatever its name and the table say,
+//! which stay in `name`, `table` and `conflicts` as what they said. Its entry stays, so it is not prepared again and gives the
+//! same quota to every later call, and the targets after it are still prepared. Effects already
+//! prepared stay as they are. An exhausted quota is never read as a fact or as an absence.
+//!
+//! Handlers. [`EffectCache::prepare_handlers`] prepares the routine that the stub of each
+//! try/finally frame jumps to as a call target, and the dataflow gives the finally body the
+//! frame pointer that the frame saved (H-EBP-HANDLER) only when the row of `HandleFinally`
+//! applies at that routine. Except and `on` frames have no row, so their handlers keep EBP
+//! unknown.
+//!
+//! Image. A `CallRef` does not name its image, and an entry is found by the RVA of its target.
+//! So the cache keeps to the image of its first preparation and gives its effects to the
+//! dataflow only through [`EffectCache::analyse`], which refuses a flow of another image before
+//! any call is read. The cache does not implement [`CallEffects`] itself, and
+//! [`EffectCache::effect_of`] takes the flow of the call with it.
+
+use std::collections::BTreeMap;
+
+use super::body::{BodyFacts, BodyRefusal, SAVED, read_body, read_work};
+use super::rtl_table::{self, RtlRow, VersionEvidence, saved_bits};
+use super::{SelfKind, SigCompleteness, StackKnowledge, Stop, settle_self, signature};
+use crate::cfg::{
+    CallKind, CallRef, CfgBudget, CfgError, CfgStop, ExceptionFrame, Flow, FlowCache, FlowOptions,
+    FrameKind, UnresolvedReason, WorkKind,
+};
+use crate::code_index::CodeIndex;
+use crate::dataflow::{
+    self, CallEffects, CallFlow, CallSummary, ConservativeEffects, DataflowOptions, DataflowResult,
+    EAX, EBP, EBX, EDI, ESI, ESP, Hypothesis, HypothesisSet, Preservation, Solution, StackDelta,
+};
+use crate::locate::Exhaustion;
+use crate::symbols::{ImportTable, ImportTarget};
+use crate::x86::GprMask;
+use crate::{ExportKind, ImageId, PeView, Rva, Va};
+
+/// Where a field of an effect comes from.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EffectEvidence {
+    /// A row of the RTL table, measured in a binary (`measured`) or from an independent source
+    /// (`independent`).
+    RtlTable { measured: bool, independent: bool },
+    /// The body of the callee in the image.
+    BodyProven,
+    /// The decorated name of the callee.
+    DecoratedName(SigCompleteness),
+    /// Only the register convention.
+    AbiAssumed,
+    /// No source, the conservative default.
+    Unknown,
+}
+
+const TABLE: EffectEvidence = EffectEvidence::RtlTable {
+    measured: true,
+    independent: false,
+};
+
+/// A value with its source.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Sourced<T> {
+    pub value: T,
+    pub source: EffectEvidence,
+}
+
+impl<T> Sourced<T> {
+    const fn new(value: T, source: EffectEvidence) -> Self {
+        Self { value, source }
+    }
+}
+
+/// The effect of a call on the registers, the stack and the flow, field by field.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Fields {
+    /// EAX, ECX and EDX always, plus the callee-saved registers shown destroyed.
+    pub clobbers: Sourced<GprMask>,
+    pub result: Sourced<GprMask>,
+    /// EBX, ESI, EDI and EBP, in that order. `None` when the register is destroyed.
+    pub preserved: [Sourced<Option<Preservation>>; 4],
+    pub stack: Sourced<StackDelta>,
+    pub flow: Sourced<CallFlow>,
+}
+
+/// EBX, ESI, EDI and EBP as indexes of the dataflow, in the order of `SAVED`.
+const SAVED_GPRS: [u8; 4] = [EBX, ESI, EDI, EBP];
+
+/// EAX, ECX and EDX, which every call may change.
+pub const VOLATILE: GprMask = GprMask(0b1101);
+
+impl Fields {
+    /// The default without any source.
+    pub const CONSERVATIVE: Fields = Fields {
+        clobbers: Sourced::new(VOLATILE, EffectEvidence::AbiAssumed),
+        result: Sourced::new(GprMask(1 << EAX), EffectEvidence::Unknown),
+        preserved: [Sourced::new(Some(Preservation::Assumed), EffectEvidence::AbiAssumed); 4],
+        stack: Sourced::new(StackDelta::Unknown, EffectEvidence::Unknown),
+        flow: Sourced::new(CallFlow::MayNotReturn, EffectEvidence::Unknown),
+    };
+
+    /// The summary the dataflow reads. A destroyed callee-saved register is in `clobbers` and
+    /// its slot of `preserved` names ESP, which the dataflow ignores there.
+    pub fn summary(&self) -> CallSummary {
+        let mut clobbers = self.clobbers.value;
+        let mut preserved = [(ESP, Preservation::Assumed); 4];
+        for (at, field) in self.preserved.iter().enumerate() {
+            match field.value {
+                Some(preservation) => preserved[at] = (SAVED_GPRS[at], preservation),
+                None => clobbers.insert(SAVED[at]),
+            }
+        }
+        let stack_hypotheses = match (self.stack.value, self.stack.source) {
+            (StackDelta::Unknown, _) => HypothesisSet::EMPTY,
+            (_, EffectEvidence::RtlTable { .. }) => HypothesisSet::of(Hypothesis::RtlMeasured),
+            (_, EffectEvidence::BodyProven) => HypothesisSet::EMPTY,
+            (_, _) => HypothesisSet::of(Hypothesis::AbiAssumed),
+        };
+        CallSummary {
+            clobbers,
+            result: self.result.value,
+            preserved,
+            stack: self.stack.value,
+            flow: self.flow.value,
+            stack_hypotheses,
+        }
+    }
+
+    /// The least upper bound of two effects of the same level. A register mask is the union, and
+    /// any other field that differs in value or in source becomes the default (destroyed,
+    /// unknown, may not return) with an `Unknown` source.
+    pub fn join(&self, other: &Fields) -> Fields {
+        fn mask(a: Sourced<GprMask>, b: Sourced<GprMask>) -> Sourced<GprMask> {
+            let source = if a.source == b.source {
+                a.source
+            } else {
+                EffectEvidence::Unknown
+            };
+            Sourced::new(GprMask(a.value.0 | b.value.0), source)
+        }
+        fn same<T: Copy + PartialEq>(a: Sourced<T>, b: Sourced<T>, top: T) -> Sourced<T> {
+            if a == b {
+                a
+            } else {
+                Sourced::new(top, EffectEvidence::Unknown)
+            }
+        }
+        let mut preserved = self.preserved;
+        for (field, theirs) in preserved.iter_mut().zip(other.preserved) {
+            *field = same(*field, theirs, None);
+        }
+        Fields {
+            clobbers: mask(self.clobbers, other.clobbers),
+            result: mask(self.result, other.result),
+            preserved,
+            stack: same(self.stack, other.stack, StackDelta::Unknown),
+            flow: same(self.flow, other.flow, CallFlow::MayNotReturn),
+        }
+    }
+
+    /// Whether `other` states nothing that `self` does not, field by field. A kept register,
+    /// a stack count or a flow of `other` is one of `self` with the same source, and `other`
+    /// destroys every register `self` destroys.
+    pub fn le(&self, other: &Fields) -> bool {
+        let subset = |a: GprMask, b: GprMask| a.0 & !b.0 == 0;
+        subset(self.clobbers.value, other.clobbers.value)
+            && subset(self.result.value, other.result.value)
+            && self
+                .preserved
+                .iter()
+                .zip(&other.preserved)
+                .all(|(mine, theirs)| theirs.value.is_none() || mine == theirs)
+            && (other.stack.value == StackDelta::Unknown || self.stack == other.stack)
+            && (other.flow.value == CallFlow::MayNotReturn || self.flow == other.flow)
+    }
+}
+
+/// What the call targets.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Target {
+    /// Code of the image at this RVA.
+    Local(u32),
+    /// The import slot at this RVA, by `call dword [slot]` or through a `jmp dword [slot]` thunk.
+    Import(u32),
+    /// The CFG left the call unresolved.
+    Unresolved(UnresolvedReason),
+    /// A slot that more than one import shares.
+    AmbiguousImport(u32),
+}
+
+/// What the name of the callee gave.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NameInfo {
+    /// No name at the target.
+    None,
+    /// An import by ordinal.
+    Ordinal,
+    /// The names at the target, their completeness (the weakest) and the join of their stacks.
+    Signature {
+        completeness: SigCompleteness,
+        stack: StackKnowledge,
+        helper: bool,
+        self_kind: SelfKind,
+    },
+    /// Nesting or a parameter list above the bounds of the decoder.
+    Bound,
+}
+
+/// What the body of a local callee gave.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BodyInfo {
+    /// The target is not code of the image.
+    NotLocal,
+    /// A `jmp dword [slot]` thunk, read as the import it jumps to.
+    Thunk,
+    Facts(BodyFacts),
+    Refused(BodyRefusal),
+    /// The CFG does not start a flow there.
+    InvalidStart,
+}
+
+/// What the RTL table gave.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TableInfo {
+    /// No row has the name of the callee.
+    NoRow,
+    /// The row applies, the bytes of the callee are the measured ones.
+    Applied(&'static RtlRow),
+    /// A row has the name, but the bytes differ or are not in the image (an import).
+    Unverified(&'static RtlRow),
+    /// A row has the name, but the image does not show that Delphi 5 built it
+    /// (`rtl_table::VersionEvidence::delphi5`), so its bytes are not checked.
+    OtherVersion(&'static RtlRow),
+}
+
+/// Conflicts between sources, each counted once per target.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Conflicts(pub u8);
+
+impl Conflicts {
+    /// The body removes another count than the name says.
+    pub const NAME_BODY: u8 = 1;
+    /// The body removes another count than the table says.
+    pub const TABLE_BODY: u8 = 2;
+    /// Two normal returns of the body remove different counts.
+    pub const BODY_RETURNS: u8 = 4;
+    /// The table removes another count than the name says.
+    pub const TABLE_NAME: u8 = 8;
+    /// The body writes a callee-saved register with no instruction that may restore it.
+    pub const BODY_REGISTERS: u8 = 16;
+
+    pub fn has(self, bit: u8) -> bool {
+        self.0 & bit != 0
+    }
+}
+
+/// The effect of the calls to one target, with what each source gave.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CallEffect {
+    pub target: Target,
+    /// The fields of the effect, the default when a quota refused it ([`CallEffect::refusal`]).
+    pub fields: Fields,
+    pub name: NameInfo,
+    pub body: BodyInfo,
+    pub table: TableInfo,
+    pub conflicts: Conflicts,
+    /// Role of EAX on entry, with the reading the body settles for a member whose first
+    /// parameter is a metaclass. `None` without a name.
+    pub self_kind: Option<Sourced<SelfKind>>,
+    /// The cumulative quota that stopped the preparation before this target, when it did. A
+    /// quota that refused the body of this target alone is in `body`
+    /// (`BodyRefusal::Exhausted`).
+    pub refused: Option<Exhaustion>,
+}
+
+impl CallEffect {
+    /// The default for a target, with no source read.
+    pub const fn conservative(target: Target) -> Self {
+        Self {
+            target,
+            fields: Fields::CONSERVATIVE,
+            name: NameInfo::None,
+            body: BodyInfo::NotLocal,
+            table: TableInfo::NoRow,
+            conflicts: Conflicts(0),
+            self_kind: None,
+            refused: None,
+        }
+    }
+
+    /// The quota that refused this effect, if one did. A cumulative quota that stopped the
+    /// preparation before the target, or a quota that refused the body of the target alone.
+    pub fn refusal(&self) -> Option<Exhaustion> {
+        match self.body {
+            BodyInfo::Refused(BodyRefusal::Exhausted(exhaustion)) => Some(exhaustion),
+            _ => self.refused,
+        }
+    }
+
+    /// The summary the dataflow reads, the only one that [`EffectCache::analyse`],
+    /// [`EffectCache::audit`] and the dataflow of the value queries use. An effect that a quota
+    /// refused gives the default, whatever its name and the table say, since with more budget its
+    /// body could contradict them.
+    pub fn summary(&self) -> CallSummary {
+        if self.refusal().is_some() {
+            ConservativeEffects::SUMMARY
+        } else {
+            self.fields.summary()
+        }
+    }
+}
+
+/// The target of a call reference, before thunks are followed.
+pub fn target_of(call: &CallRef) -> Target {
+    match call.kind {
+        CallKind::Local => match call.target() {
+            Some(rva) => Target::Local(rva),
+            None => Target::Unresolved(UnresolvedReason::Indirect),
+        },
+        CallKind::ImportUnambiguous => Target::Import(call.target_rva),
+        CallKind::ImportAmbiguous => Target::AmbiguousImport(call.target_rva),
+        CallKind::Unresolved(reason) => Target::Unresolved(reason),
+    }
+}
+
+/// Combines the sources of one target into its fields, by the rules of the module.
+pub fn combine(
+    table: Option<&RtlRow>,
+    body: Option<&BodyFacts>,
+    name: Option<StackKnowledge>,
+) -> (Fields, Conflicts) {
+    let mut fields = Fields::CONSERVATIVE;
+    let mut conflicts = 0u8;
+    let name_pops = match name {
+        Some(StackKnowledge::Exact(dwords)) => dwords.checked_mul(4),
+        _ => None,
+    };
+    let table_pops = table.and_then(|row| row.pops);
+    let body_pops = body.and_then(|facts| facts.pops);
+    let returns_disagree = body.is_some_and(|facts| facts.pops_conflict);
+    // the body contradicts a count when its returns disagree or remove another one
+    let contradicts = |count: u16| {
+        returns_disagree
+            || body
+                .and_then(|facts| facts.ret_pops)
+                .is_some_and(|ret| ret != count)
+    };
+    if returns_disagree {
+        conflicts |= Conflicts::BODY_RETURNS;
+    }
+    let unknown = Sourced::new(StackDelta::Unknown, EffectEvidence::Unknown);
+    fields.stack = match (body_pops, table_pops, name_pops) {
+        _ if returns_disagree => unknown,
+        (Some(proved), Some(measured), _) if proved != measured => {
+            conflicts |= Conflicts::TABLE_BODY;
+            unknown
+        }
+        (Some(proved), _, _) => {
+            Sourced::new(StackDelta::CalleePops(proved), EffectEvidence::BodyProven)
+        }
+        (None, Some(measured), _) if contradicts(measured) => {
+            conflicts |= Conflicts::TABLE_BODY;
+            unknown
+        }
+        (None, Some(measured), _) => Sourced::new(StackDelta::CalleePops(measured), TABLE),
+        (None, None, Some(bytes)) if !contradicts(bytes) => Sourced::new(
+            StackDelta::CalleePops(bytes),
+            EffectEvidence::DecoratedName(SigCompleteness::Complete),
+        ),
+        (None, None, _) => unknown,
+    };
+    // a count the name does not admit, a range or an exact one, is a conflict with the name
+    if let Some(name) = name {
+        let admits =
+            |count: u16| count.is_multiple_of(4) && StackKnowledge::Exact(count / 4).le(name);
+        let body_counts = body.and_then(|facts| facts.ret_pops);
+        if (returns_disagree && name_pops.is_some())
+            || body_counts.is_some_and(|count| !admits(count))
+        {
+            conflicts |= Conflicts::NAME_BODY;
+        }
+        if table_pops.is_some_and(|measured| !admits(measured)) {
+            conflicts |= Conflicts::TABLE_NAME;
+        }
+    }
+    if let Some(facts) = body
+        && facts.no_return
+    {
+        fields.flow = Sourced::new(CallFlow::NoReturn, EffectEvidence::BodyProven);
+    }
+    let body_unrestored = body.map_or(0, |facts| saved_bits(facts.unrestored));
+    if body_unrestored != 0 {
+        conflicts |= Conflicts::BODY_REGISTERS;
+    }
+    let table_unrestored = table.map_or(0, |row| row.unrestored);
+    // a body that disagrees with the row on the stack, or whose returns disagree, is not the
+    // routine the row measured
+    let kept = match table {
+        Some(row) if conflicts & (Conflicts::TABLE_BODY | Conflicts::BODY_RETURNS) == 0 => row.kept,
+        _ => 0,
+    };
+    let body_kept = body.map_or(0, |facts| saved_bits(facts.kept));
+    let body_under_abi = body.map_or(0, |facts| saved_bits(facts.kept_under_abi));
+    let mut clobber_source = EffectEvidence::AbiAssumed;
+    for (at, field) in fields.preserved.iter_mut().enumerate() {
+        let bit = 1u8 << at;
+        if body_unrestored & bit != 0 {
+            *field = Sourced::new(None, EffectEvidence::BodyProven);
+            clobber_source = EffectEvidence::BodyProven;
+        } else if table_unrestored & bit != 0 {
+            *field = Sourced::new(None, TABLE);
+            if clobber_source == EffectEvidence::AbiAssumed {
+                clobber_source = TABLE;
+            }
+        } else if kept & bit != 0 {
+            *field = Sourced::new(Some(Preservation::Measured), TABLE);
+        } else if body_kept & bit != 0 {
+            *field = Sourced::new(Some(Preservation::BodyProven), EffectEvidence::BodyProven);
+        } else if body_under_abi & bit != 0 {
+            *field = Sourced::new(
+                Some(Preservation::BodyProvenUnderAbi),
+                EffectEvidence::BodyProven,
+            );
+        }
+    }
+    fields.clobbers.source = clobber_source;
+    (fields, Conflicts(conflicts))
+}
+
+/// Effects of the call targets of a session, prepared under a budget and read without one.
+#[derive(Debug, Default)]
+pub struct EffectCache {
+    /// Prepared local and import targets, by `key`. Unresolved calls and ambiguous slots need
+    /// no preparation and always have the default.
+    entries: BTreeMap<(u8, u32), CallEffect>,
+    refused: Option<Exhaustion>,
+    stats: EffectStats,
+    /// Evidence of the version, read at the first local target with a row.
+    version: Option<VersionEvidence>,
+    /// The image of the first preparation. The entries and the evidence of the version belong
+    /// to it, so another image is refused.
+    image: Option<ImageId>,
+    /// Facts of the bodies of local targets that an analysis of their own flow read, by RVA.
+    bodies: BTreeMap<u32, BodyFacts>,
+    /// The local routine that the stub of a try/finally frame jumps to, by the RVA of the stub,
+    /// `None` for a stub that jumps elsewhere ([`EffectCache::prepare_handlers`]).
+    stubs: BTreeMap<u32, Option<u32>>,
+}
+
+/// Counters of [`EffectCache::prepare`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct EffectStats {
+    /// Targets prepared, one entry each.
+    pub targets: u64,
+    /// Local targets whose flow was asked of the cache.
+    pub flows: u64,
+    /// Bodies read.
+    pub bodies: u64,
+    /// Names decoded.
+    pub names: u64,
+    /// Table rows checked against the bytes of a target.
+    pub rows_checked: u64,
+    /// Readings of the evidence of the version, at most one.
+    pub versions: u64,
+    /// Bytes reserved in the parent budget for the entries and the kept bodies.
+    pub bytes: u64,
+    /// Bodies kept from the analysis of their own flow ([`EffectCache::keep_body`]).
+    pub bodies_kept: u64,
+    /// Local targets whose kept body took the place of building their flow and reading it.
+    pub bodies_reused: u64,
+    /// Semantic re-decode work of the bodies read here.
+    pub body_redecode: u64,
+    /// Session work of asking the flows of local targets, built or found in the cache.
+    pub flow_work: u64,
+    /// Local targets whose body a quota of one flow or of the live memory refused, each kept
+    /// with its quota.
+    pub bodies_refused: u64,
+    /// Registers that an applied row measured kept and the body proves kept, with no
+    /// hypothesis or under the convention.
+    pub measured_body_proven: u64,
+    /// Registers that an applied row measured kept and the body does not prove kept.
+    pub measured_body_unproven: u64,
+    /// Registers where an applied row and the body disagree, one kept and the other written
+    /// without restoring it.
+    pub measured_body_disagree: u64,
+    /// Targets with an applied row and no facts of their body, whatever refused it, so the
+    /// three counts above leave their rows out.
+    pub measured_without_body: u64,
+    /// Of those, the targets whose body a quota refused.
+    pub measured_body_exhausted: u64,
+}
+
+impl EffectCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn stats(&self) -> EffectStats {
+        self.stats
+    }
+
+    /// Evidence of the version of the image, once a local target with a row asked for it.
+    pub fn version(&self) -> Option<VersionEvidence> {
+        self.version
+    }
+
+    /// The cumulative quota that stopped the preparation, if one did.
+    pub fn refused(&self) -> Option<Exhaustion> {
+        self.refused
+    }
+
+    /// The image the cache was first prepared for, the only one it serves.
+    pub fn image(&self) -> Option<ImageId> {
+        self.image
+    }
+
+    /// The effect of `call`, a call of `flow`, or the default when its target was not prepared.
+    /// A flow of another image than the cache, or a call that is not one of the flow, is
+    /// refused, since the entry is found by the RVA of the target alone.
+    pub fn effect_of(&self, flow: &Flow, call: &CallRef) -> Result<CallEffect, CfgError> {
+        self.check(flow)?;
+        let found = flow
+            .calls
+            .binary_search_by_key(&call.site_rva, |own| own.site_rva)
+            .is_ok_and(|at| flow.calls[at] == *call);
+        if !found {
+            return Err(CfgError::Internal("the call is not one of the flow"));
+        }
+        Ok(self.lookup(call))
+    }
+
+    /// The facts of the body at `rva` kept from the analysis of its own flow.
+    pub fn kept_body(&self, rva: u32) -> Option<&BodyFacts> {
+        self.bodies.get(&rva)
+    }
+
+    /// Work of one search among the effects, while `more` of them may still
+    /// be added.
+    pub(crate) fn search_work(&self, more: usize) -> u64 {
+        crate::values::search_work(self.entries.len().saturating_add(more))
+    }
+
+    /// Whether `call` has a target that needs preparation and was not prepared.
+    pub(crate) fn needs(&self, call: &CallRef) -> bool {
+        key(target_of(call)).is_some_and(|key| !self.entries.contains_key(&key))
+    }
+
+    /// Refuses a flow of another image than the one the cache serves.
+    fn check(&self, flow: &Flow) -> Result<(), CfgError> {
+        if self.image == Some(flow.key.image_id) {
+            Ok(())
+        } else {
+            Err(CfgError::ImageMismatch)
+        }
+    }
+
+    fn lookup(&self, call: &CallRef) -> CallEffect {
+        let target = target_of(call);
+        match key(target) {
+            None => CallEffect::conservative(target),
+            Some(key) => self.entries.get(&key).copied().unwrap_or(CallEffect {
+                refused: self.refused,
+                ..CallEffect::conservative(target)
+            }),
+        }
+    }
+
+    /// The dataflow of `flow` with the effects of the cache. A flow of another image than the
+    /// cache, or than `image`, is refused with `CfgError::ImageMismatch` before any call is read,
+    /// so no call takes the effect of a target of another image.
+    pub fn analyse(
+        &self,
+        budget: &mut CfgBudget<'_>,
+        image: &PeView<'_>,
+        flow: &Flow,
+        options: DataflowOptions,
+    ) -> Result<DataflowResult, CfgError> {
+        self.check(flow)?;
+        dataflow::analyse(budget, image, flow, &Bound(self), options)
+    }
+
+    /// [`dataflow::analyse_census`] with the effects of the cache.
+    pub fn analyse_census(
+        &self,
+        budget: &mut CfgBudget<'_>,
+        image: &PeView<'_>,
+        flow: &Flow,
+        options: DataflowOptions,
+    ) -> Result<(DataflowResult, Option<dataflow::Census>), CfgError> {
+        self.check(flow)?;
+        dataflow::analyse_census(budget, image, flow, &Bound(self), options)
+    }
+
+    /// [`dataflow::audit`] of `flow` with the effects of the cache, refused as in
+    /// [`EffectCache::analyse`] for a flow of another image.
+    pub fn audit(
+        &self,
+        budget: &mut CfgBudget<'_>,
+        image: &PeView<'_>,
+        flow: &Flow,
+        seed: u64,
+    ) -> Result<Option<dataflow::Audit>, CfgError> {
+        self.check(flow)?;
+        if flow.key.image_id != image.id() {
+            return Err(CfgError::ImageMismatch);
+        }
+        dataflow::audit(budget, image, flow, &Bound(self), seed)
+    }
+
+    /// [`EffectCache::analyse`] through [`dataflow::analyse_with`].
+    pub(crate) fn analyse_with<'p, O: dataflow::Observe, R>(
+        &self,
+        budget: &mut CfgBudget<'p>,
+        image: &PeView<'_>,
+        flow: &Flow,
+        options: DataflowOptions,
+        observer: &mut O,
+        then: impl FnOnce(&mut CfgBudget<'p>, &dataflow::Program, &Solution, &mut O) -> R,
+    ) -> Result<(DataflowResult, Option<R>), CfgError> {
+        self.check(flow)?;
+        dataflow::analyse_with(budget, image, flow, &Bound(self), options, observer, then)
+    }
+
+    /// The quota that a call of `calls` owes its effect to, in the order of the calls. That is
+    /// the quota that stopped the preparation before its target, or the quota of the flow of a
+    /// local target that refused its body. With more budget either could give another effect,
+    /// so a value that crosses such a call is not a fact. A target that needs preparation and
+    /// has none is an error, since the caller prepares the calls first.
+    pub(crate) fn refusal_of(&self, calls: &[CallRef]) -> Result<Option<Exhaustion>, CfgError> {
+        for call in calls {
+            let Some(key) = key(target_of(call)) else {
+                continue;
+            };
+            match self.entries.get(&key) {
+                None => match self.refused {
+                    Some(exhaustion) => return Ok(Some(exhaustion)),
+                    None => return Err(CfgError::Internal("a call target was not prepared")),
+                },
+                Some(CallEffect {
+                    body: BodyInfo::Refused(BodyRefusal::Exhausted(exhaustion)),
+                    ..
+                }) => return Ok(Some(*exhaustion)),
+                Some(_) => {}
+            }
+        }
+        Ok(None)
+    }
+
+    /// Keeps the facts of the body of `flow`, read by the analysis of the flow itself, so that a
+    /// call to its start needs neither its flow nor another reading. The flow is the exact one
+    /// with `FlowOptions::LOCATE` of a local target of the image of the cache, and `facts` are
+    /// what [`super::body::read_body`] gives for it, the registers it keeps included
+    /// (`body::with_proof`). The query work of the reading and the bytes of the entry are
+    /// charged here. Nothing is kept for a target already prepared or kept, or when a quota
+    /// refuses the charges.
+    pub(crate) fn keep_body(
+        &mut self,
+        image: &PeView<'_>,
+        flow: &Flow,
+        facts: BodyFacts,
+        budget: &mut CfgBudget<'_>,
+    ) -> bool {
+        if self.check(flow).is_err()
+            || flow.key.image_id != image.id()
+            || flow.key.options != FlowOptions::LOCATE
+            || dataflow::flow_evidence(flow) != dataflow::FlowEvidence::Exact
+        {
+            return false;
+        }
+        let Some(rva) = image.va_to_rva(flow.key.start).map(|rva| rva.0) else {
+            return false;
+        };
+        if self.entries.contains_key(&(0, rva)) || self.bodies.contains_key(&rva) {
+            return false;
+        }
+        let entry = size_of::<(u32, BodyFacts)>() as u64 * 2;
+        if budget
+            .charge_work(read_work(flow), WorkKind::Query)
+            .is_err()
+            || budget.parent_mut().reserve(entry).is_err()
+        {
+            return false;
+        }
+        self.stats.bytes += entry;
+        self.stats.bodies_kept += 1;
+        self.bodies.insert(rva, facts);
+        true
+    }
+
+    /// Prepares the targets of `calls` not prepared yet, in their order. Flows of local callees
+    /// come from `flows` with `FlowOptions::LOCATE`, the profile of the claims, charged to
+    /// `budget`, and so do the reading of their bodies, the decoding of names (parent work) and
+    /// the bytes of table rows (parent work). After the first cumulative quota that refuses a
+    /// charge, no target is prepared again. A quota of one flow or of the live memory refuses
+    /// the body of its target alone, which keeps an entry with that quota, and the preparation
+    /// goes on with the next target. Errors other than quotas are inconsistencies of the image and
+    /// the flows. `image`, `index` and `imports` must be of one image, the same in every call,
+    /// or the call fails with `CfgError::ImageMismatch` and prepares nothing.
+    pub fn prepare<'a>(
+        &mut self,
+        image: &'a PeView<'a>,
+        index: &CodeIndex<'a>,
+        imports: &ImportTable<'a>,
+        flows: &mut FlowCache,
+        budget: &mut CfgBudget<'_>,
+        calls: &[CallRef],
+    ) -> Result<(), CfgError> {
+        let id = image.id();
+        if id != index.image_id() || id != imports.image_id() || *self.image.get_or_insert(id) != id
+        {
+            return Err(CfgError::ImageMismatch);
+        }
+        for call in calls {
+            if self.refused.is_some() {
+                return Ok(());
+            }
+            self.prepare_target(image, index, imports, flows, budget, target_of(call))?;
+        }
+        Ok(())
+    }
+
+    /// The stubs of the try/finally frames of `flow`, by their RVA, which
+    /// [`EffectCache::prepare_handlers`] takes.
+    pub fn finally_stubs(flow: &Flow) -> impl Iterator<Item = u32> + '_ {
+        flow.exception_frames
+            .iter()
+            .filter(|frame| frame.kind == FrameKind::Finally)
+            .map(|frame| frame.handler_rva)
+    }
+
+    /// Whether a stub of `stubs` needs [`EffectCache::prepare_handlers`].
+    pub(crate) fn needs_stubs(&self, stubs: &[u32]) -> bool {
+        stubs.iter().any(|stub| !self.stubs.contains_key(stub))
+    }
+
+    /// Prepares the RTL routine that each stub of `stubs` (`EffectCache::finally_stubs`) jumps
+    /// to with `jmp rel32`, as the target of a call, so the dataflow gives the finally body the
+    /// frame pointer that the frame saved (H-EBP-HANDLER) when the routine has the evidence of
+    /// the table, the name and the bytes of the `HandleFinally` row and the marks of Delphi 5
+    /// (`TableInfo::Applied`). A stub that jumps elsewhere, an import included, gives no
+    /// evidence. The five bytes of each stub (parent work) and the bytes of its entry (parent
+    /// memory) are charged here, and a quota that refuses them ends the preparation as a
+    /// cumulative quota does in [`EffectCache::prepare`], with the same image checks.
+    pub fn prepare_handlers<'a>(
+        &mut self,
+        image: &'a PeView<'a>,
+        index: &CodeIndex<'a>,
+        imports: &ImportTable<'a>,
+        flows: &mut FlowCache,
+        budget: &mut CfgBudget<'_>,
+        stubs: &[u32],
+    ) -> Result<(), CfgError> {
+        let id = image.id();
+        if id != index.image_id() || id != imports.image_id() || *self.image.get_or_insert(id) != id
+        {
+            return Err(CfgError::ImageMismatch);
+        }
+        for &stub in stubs {
+            if self.refused.is_some() {
+                return Ok(());
+            }
+            if self.stubs.contains_key(&stub) {
+                continue;
+            }
+            let entry = size_of::<(u32, Option<u32>)>() as u64 * 2;
+            if let Err(error) = budget.parent_mut().reserve(entry) {
+                self.refused = Some(Exhaustion::Cfg(CfgStop::Budget(error).resource()));
+                return Ok(());
+            }
+            self.stats.bytes += entry;
+            let target = match image.read(Rva(stub), 5, budget.parent_mut()) {
+                Ok([0xe9, rel @ ..]) => {
+                    let rel = u32::from_le_bytes([rel[0], rel[1], rel[2], rel[3]]);
+                    Some(stub.wrapping_add(5).wrapping_add(rel))
+                }
+                Ok(_) | Err(crate::Error::Malformed(_)) => None,
+                Err(error) => {
+                    self.refused = Some(Exhaustion::Cfg(CfgStop::Budget(error).resource()));
+                    return Ok(());
+                }
+            };
+            self.stubs.insert(stub, target);
+            if let Some(target) = target {
+                self.prepare_target(image, index, imports, flows, budget, Target::Local(target))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The quota that the frame pointer of the finally bodies of `stubs` owes its evidence to,
+    /// the cumulative quota that stopped [`EffectCache::prepare_handlers`] before a stub or its
+    /// routine. With more budget the evidence could hold, so a value that rests on such a
+    /// handler is not a fact. A stub that needs preparation and has none is an error.
+    pub(crate) fn handler_refusal(&self, stubs: &[u32]) -> Result<Option<Exhaustion>, CfgError> {
+        for stub in stubs {
+            let prepared = match self.stubs.get(stub) {
+                None => false,
+                Some(None) => true,
+                Some(Some(target)) => self.entries.contains_key(&(0, *target)),
+            };
+            if !prepared {
+                return match self.refused {
+                    Some(exhaustion) => Ok(Some(exhaustion)),
+                    None => Err(CfgError::Internal("a finally stub was not prepared")),
+                };
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether the routine of the stub of `frame` has the evidence of H-EBP-HANDLER.
+    fn handler_evidence(&self, frame: &ExceptionFrame) -> bool {
+        frame.kind == FrameKind::Finally
+            && self
+                .stubs
+                .get(&frame.handler_rva)
+                .copied()
+                .flatten()
+                .and_then(|target| self.entries.get(&(0, target)))
+                .is_some_and(|effect| {
+                    matches!(effect.table, TableInfo::Applied(row) if row.name == HANDLE_FINALLY)
+                })
+    }
+
+    /// Prepares `target` as [`EffectCache::prepare`] prepares the target of a call, when it
+    /// needs preparation and has none.
+    fn prepare_target<'a>(
+        &mut self,
+        image: &'a PeView<'a>,
+        index: &CodeIndex<'a>,
+        imports: &ImportTable<'a>,
+        flows: &mut FlowCache,
+        budget: &mut CfgBudget<'_>,
+        target: Target,
+    ) -> Result<(), CfgError> {
+        let Some(key) = key(target) else {
+            return Ok(());
+        };
+        if self.entries.contains_key(&key) {
+            return Ok(());
+        }
+        let entry = size_of::<((u8, u32), CallEffect)>() as u64 * 2;
+        if let Err(error) = budget.parent_mut().reserve(entry) {
+            self.refused = Some(Exhaustion::Cfg(CfgStop::Budget(error).resource()));
+            return Ok(());
+        }
+        self.stats.bytes += entry;
+        match self.compute(image, index, imports, flows, budget, target)? {
+            Ok(effect) => {
+                self.stats.targets += 1;
+                self.entries.insert(key, effect);
+            }
+            Err(exhaustion) if exhaustion.spent() => self.refused = Some(exhaustion),
+            // `compute` turns a quota that is not cumulative into the refusal of the body,
+            // so none comes here; one would keep the default with its quota
+            Err(exhaustion) => {
+                self.stats.targets += 1;
+                self.stats.bodies_refused += 1;
+                let body = BodyInfo::Refused(BodyRefusal::Exhausted(exhaustion));
+                self.entries.insert(
+                    key,
+                    CallEffect {
+                        body,
+                        ..CallEffect::conservative(target)
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn compute<'a>(
+        &mut self,
+        image: &'a PeView<'a>,
+        index: &CodeIndex<'a>,
+        imports: &ImportTable<'a>,
+        flows: &mut FlowCache,
+        budget: &mut CfgBudget<'_>,
+        target: Target,
+    ) -> Result<Result<CallEffect, Exhaustion>, CfgError> {
+        let mut effect = CallEffect::conservative(target);
+        let quota = |error: crate::Error| Exhaustion::Cfg(CfgStop::Budget(error).resource());
+        let slot = match target {
+            Target::Unresolved(_) | Target::AmbiguousImport(_) => return Ok(Ok(effect)),
+            Target::Import(slot) => Some(slot),
+            Target::Local(rva) => {
+                if let Err(error) = budget.parent_mut().work(1) {
+                    return Ok(Err(quota(error)));
+                }
+                thunk_slot(image, imports, rva)
+            }
+        };
+        if let Some(slot) = slot {
+            if matches!(target, Target::Local(_)) {
+                effect.body = BodyInfo::Thunk;
+            }
+            let name = match imports.by_slot(Rva(slot)).map(|(_, import)| import.target) {
+                Some(ImportTarget::Name { name, .. }) => name,
+                Some(ImportTarget::Ordinal(_)) => {
+                    effect.name = NameInfo::Ordinal;
+                    return Ok(Ok(effect));
+                }
+                None => return Ok(Ok(effect)),
+            };
+            if let Some(row) = rtl_table::row(name) {
+                effect.table = TableInfo::Unverified(row);
+            }
+            match self.name_info(name, budget) {
+                Ok(info) => effect.name = info,
+                Err(exhaustion) => return Ok(Err(exhaustion)),
+            }
+            let (fields, conflicts) = combine(None, None, name_stack(effect.name));
+            effect.fields = fields;
+            effect.conflicts = conflicts;
+            effect.self_kind = name_self(effect.name);
+            return Ok(Ok(effect));
+        }
+        let Target::Local(rva) = target else {
+            return Ok(Ok(effect));
+        };
+        let va = Va(image.image_base().0 + u64::from(rva));
+        // names at the target, the weakest completeness and the join of their stacks
+        let exports = index.exports();
+        let first = exports.partition_point(|export| export.va < va);
+        let mut info = NameInfo::None;
+        let mut row = None;
+        for export in exports[first..].iter().take_while(|export| export.va == va) {
+            if export.kind != ExportKind::Function {
+                continue;
+            }
+            if let Some(found) = rtl_table::row(export.name) {
+                row = Some(found);
+            }
+            let next = match self.name_info(export.name, budget) {
+                Ok(next) => next,
+                Err(exhaustion) => return Ok(Err(exhaustion)),
+            };
+            info = join_names(info, next);
+        }
+        effect.name = info;
+        if let Some(row) = row {
+            let version = match self.version {
+                Some(version) => version,
+                None => {
+                    self.stats.versions += 1;
+                    match rtl_table::version_evidence(image, index.exports(), budget.parent_mut()) {
+                        Ok(version) => *self.version.insert(version),
+                        Err(error) => return Ok(Err(quota(error))),
+                    }
+                }
+            };
+            effect.table = if version.delphi5() {
+                self.stats.rows_checked += 1;
+                match rtl_table::verify(row, image, Rva(rva), budget.parent_mut()) {
+                    Ok(true) => TableInfo::Applied(row),
+                    Ok(false) => TableInfo::Unverified(row),
+                    Err(error) => return Ok(Err(quota(error))),
+                }
+            } else {
+                TableInfo::OtherVersion(row)
+            };
+        }
+        if let Some(&facts) = self.bodies.get(&rva) {
+            self.stats.bodies_reused += 1;
+            effect.body = BodyInfo::Facts(facts);
+            return Ok(self.finish(effect, Some(facts), index, va, budget));
+        }
+        self.stats.flows += 1;
+        let work = budget.session_work();
+        let flow = flows.get(image, index, imports, va, FlowOptions::LOCATE, budget);
+        self.stats.flow_work += budget.session_work() - work;
+        let flow = match flow {
+            Ok(flow) => flow,
+            // a cumulative quota stops the preparation, any other refuses this body only
+            Err(CfgError::Exhausted(resource)) if Exhaustion::Cfg(resource).spent() => {
+                return Ok(Err(Exhaustion::Cfg(resource)));
+            }
+            Err(CfgError::Exhausted(resource)) => {
+                self.stats.bodies_refused += 1;
+                effect.body = BodyInfo::Refused(BodyRefusal::Exhausted(Exhaustion::Cfg(resource)));
+                return Ok(self.finish(effect, None, index, va, budget));
+            }
+            Err(CfgError::InvalidStart) => {
+                effect.body = BodyInfo::InvalidStart;
+                return Ok(self.finish(effect, None, index, va, budget));
+            }
+            Err(error) => return Err(error),
+        };
+        self.stats.bodies += 1;
+        let redecode = budget.redecode_work();
+        let body = read_body(budget, image, flow);
+        self.stats.body_redecode += budget.redecode_work() - redecode;
+        effect.body = match body? {
+            Ok(facts) => BodyInfo::Facts(facts),
+            // a cumulative quota stops the preparation, any other refuses this body only
+            Err(BodyRefusal::Exhausted(exhaustion)) if exhaustion.spent() => {
+                return Ok(Err(exhaustion));
+            }
+            Err(refusal) => {
+                if matches!(refusal, BodyRefusal::Exhausted(_)) {
+                    self.stats.bodies_refused += 1;
+                }
+                BodyInfo::Refused(refusal)
+            }
+        };
+        let facts = match effect.body {
+            BodyInfo::Facts(facts) => Some(facts),
+            _ => None,
+        };
+        Ok(self.finish(effect, facts, index, va, budget))
+    }
+
+    /// Combines the sources of a local target and settles its Self by the body.
+    fn finish(
+        &mut self,
+        mut effect: CallEffect,
+        facts: Option<BodyFacts>,
+        index: &CodeIndex<'_>,
+        va: Va,
+        budget: &mut CfgBudget<'_>,
+    ) -> Result<CallEffect, Exhaustion> {
+        let table = match effect.table {
+            TableInfo::Applied(row) => Some(row),
+            _ => None,
+        };
+        let (fields, conflicts) = combine(table, facts.as_ref(), name_stack(effect.name));
+        if let (Some(row), Some(facts)) = (table, facts.as_ref()) {
+            let proven = saved_bits(facts.kept) | saved_bits(facts.kept_under_abi);
+            let unrestored = saved_bits(facts.unrestored);
+            self.stats.measured_body_proven += u64::from((row.kept & proven).count_ones());
+            self.stats.measured_body_unproven +=
+                u64::from((row.kept & !proven & !unrestored).count_ones());
+            self.stats.measured_body_disagree +=
+                u64::from(((row.kept & unrestored) | (row.unrestored & proven)).count_ones());
+        }
+        if table.is_some() && facts.is_none() {
+            self.stats.measured_without_body += 1;
+            if matches!(effect.body, BodyInfo::Refused(BodyRefusal::Exhausted(_))) {
+                self.stats.measured_body_exhausted += 1;
+            }
+        }
+        // a body refused by a quota leaves the default, and the name and the row stay in
+        // `name`, `table` and `conflicts` as what they said
+        effect.fields = if effect.refusal().is_some() {
+            Fields::CONSERVATIVE
+        } else {
+            fields
+        };
+        effect.conflicts = conflicts;
+        effect.self_kind = name_self(effect.name);
+        let pops = facts.and_then(|facts| facts.pops);
+        if let (
+            Some(pops),
+            Some(Sourced {
+                value: SelfKind::Ambiguous,
+                ..
+            }),
+        ) = (pops, effect.self_kind)
+        {
+            let exports = index.exports();
+            let first = exports.partition_point(|export| export.va < va);
+            let mut settled: Option<SelfKind> = None;
+            for export in exports[first..].iter().take_while(|export| export.va == va) {
+                if export.kind != ExportKind::Function {
+                    continue;
+                }
+                self.stats.names += 1;
+                let kind = match signature(export.name, budget.parent_mut()).and_then(|signature| {
+                    settle_self(&signature, export.name, pops, budget.parent_mut())
+                }) {
+                    Ok(kind) => kind,
+                    Err(Stop::Bound) => SelfKind::Ambiguous,
+                    Err(Stop::Budget(error)) => {
+                        return Err(Exhaustion::Cfg(CfgStop::Budget(error).resource()));
+                    }
+                };
+                settled = Some(match settled {
+                    Some(other) if other != kind => SelfKind::Ambiguous,
+                    _ => kind,
+                });
+            }
+            if let Some(kind) = settled.filter(|&kind| kind != SelfKind::Ambiguous) {
+                effect.self_kind = Some(Sourced::new(kind, EffectEvidence::BodyProven));
+            }
+        }
+        Ok(effect)
+    }
+
+    fn name_info(
+        &mut self,
+        name: &[u8],
+        budget: &mut CfgBudget<'_>,
+    ) -> Result<NameInfo, Exhaustion> {
+        self.stats.names += 1;
+        match signature(name, budget.parent_mut()) {
+            Ok(signature) => Ok(NameInfo::Signature {
+                completeness: signature.completeness(),
+                stack: signature.stack(),
+                helper: signature.helper(),
+                self_kind: signature.self_kind(),
+            }),
+            Err(Stop::Bound) => Ok(NameInfo::Bound),
+            Err(Stop::Budget(error)) => Err(Exhaustion::Cfg(CfgStop::Budget(error).resource())),
+        }
+    }
+}
+
+/// The effects of a cache for the dataflow of a flow that [`EffectCache::analyse`] checked to be
+/// of the image of the cache. The summary is found by the RVA of the target.
+struct Bound<'c>(&'c EffectCache);
+
+impl CallEffects for Bound<'_> {
+    fn effect(&self, site: &CallRef) -> CallSummary {
+        key(target_of(site))
+            .and_then(|key| self.0.entries.get(&key))
+            .map_or(ConservativeEffects::SUMMARY, CallEffect::summary)
+    }
+
+    fn handler_ebp(&self, _flow: &Flow, frame: &ExceptionFrame) -> bool {
+        self.0.handler_evidence(frame)
+    }
+}
+
+/// Name of the RTL routine whose row gives the evidence of H-EBP-HANDLER.
+const HANDLE_FINALLY: &[u8] = b"@System@@HandleFinally$qqrv";
+
+/// Key of a target that needs preparation.
+fn key(target: Target) -> Option<(u8, u32)> {
+    match target {
+        Target::Local(rva) => Some((0, rva)),
+        Target::Import(slot) => Some((1, slot)),
+        Target::Unresolved(_) | Target::AmbiguousImport(_) => None,
+    }
+}
+
+/// The import slot of a `jmp dword [slot]` thunk at `rva`.
+fn thunk_slot(image: &PeView<'_>, imports: &ImportTable<'_>, rva: u32) -> Option<u32> {
+    let bytes = image.tail(Rva(rva)).ok()?;
+    let [0xff, 0x25, a, b, c, d, ..] = *bytes else {
+        return None;
+    };
+    let slot = image.va_to_rva(Va(u64::from(u32::from_le_bytes([a, b, c, d]))))?;
+    imports.by_slot(slot).map(|_| slot.0)
+}
+
+/// The stack a name gives, only for a complete name.
+fn name_stack(info: NameInfo) -> Option<StackKnowledge> {
+    match info {
+        NameInfo::Signature {
+            completeness: SigCompleteness::Complete,
+            stack,
+            ..
+        } => Some(stack),
+        _ => None,
+    }
+}
+
+fn name_self(info: NameInfo) -> Option<Sourced<SelfKind>> {
+    match info {
+        NameInfo::Signature {
+            completeness,
+            self_kind,
+            ..
+        } => Some(Sourced::new(
+            self_kind,
+            EffectEvidence::DecoratedName(completeness),
+        )),
+        _ => None,
+    }
+}
+
+/// Two names at one address. The weaker completeness, the join of the stacks, and the kind of
+/// Self only when both agree.
+fn join_names(a: NameInfo, b: NameInfo) -> NameInfo {
+    match (a, b) {
+        (NameInfo::None, other) | (other, NameInfo::None) => other,
+        (
+            NameInfo::Signature {
+                completeness: ca,
+                stack: sa,
+                helper: ha,
+                self_kind: ka,
+            },
+            NameInfo::Signature {
+                completeness: cb,
+                stack: sb,
+                helper: hb,
+                self_kind: kb,
+            },
+        ) => NameInfo::Signature {
+            completeness: if ca == cb {
+                ca
+            } else {
+                SigCompleteness::Malformed
+            },
+            stack: sa.join(sb),
+            helper: ha || hb,
+            self_kind: if ka == kb { ka } else { SelfKind::Ambiguous },
+        },
+        _ => NameInfo::Bound,
+    }
+}
+
+#[cfg(test)]
+#[path = "effects_tests.rs"]
+mod tests;

@@ -1,0 +1,18 @@
+{
+    "version": "0.2.0",
+    "commit": "fc3a400605a36a1c8aea08c014bd7a99b051525b",
+    "executables": {
+        "linux-amd64/go-inspect": {
+            "sha256": "8ab020c206b890d5542d9fed30f1abb423e69d748511958b8a39a02832f6134f",
+            "notices": [
+                "src/go-inspect/THIRD-PARTY-NOTICES"
+            ]
+        },
+        "windows-amd64/go-inspect.exe": {
+            "sha256": "1c446508bd80ad149a180897c331c2a17d96f31c263373dec7b50a71b18372b3",
+            "notices": [
+                "src/go-inspect/THIRD-PARTY-NOTICES"
+            ]
+        }
+    }
+}

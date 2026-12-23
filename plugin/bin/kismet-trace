@@ -1,0 +1,565 @@
+#!/usr/bin/env python3
+"""Read Unreal Engine blueprint bytecode (Kismet) from a CUE4Parse JSON export.
+
+  kismet-trace list FILE [FUNCTION...]   functions as pseudocode, event entries marked
+  kismet-trace events FILE               event functions and where their code starts
+  kismet-trace follow FILE EVENT...      the statements one event runs, branch by branch
+
+FILE is the JSON CUE4Parse writes for a package (its list of exports) with
+the script bytecode included, which needs ReadScriptData set on the provider.
+
+A blueprint compiles all of its event graphs into one ExecuteUbergraph
+function. Each event is a small stub that calls it with the offset where its
+code starts, and the code inside is held together by jumps and an execution
+flow stack. `follow` starts at that offset, follows the jumps, emulates the
+stack and prints each branch on its own.
+"""
+import argparse
+import json
+import os
+import re
+import sys
+
+MAX_STEPS = 20000
+
+
+def safe(text):
+    """Escape characters that aren't printable. Names and strings come from the game files."""
+    return "".join(c if c.isprintable() else f"\\x{ord(c):02x}" for c in text)
+
+
+def short(obj):
+    """Display name of a property, function or object reference.
+
+    `Function'Class:Name'` becomes `Name`, a class default object loses its
+    `Default__` prefix and a property keeps its own name.
+    """
+    if isinstance(obj, str):
+        return obj
+    if not isinstance(obj, dict):
+        return str(obj)
+    if "Name" in obj and "Type" in obj:
+        return obj["Name"]
+    # From UE 4.25 a property is a field path. CUE4Parse writes the property it resolves under
+    # Property, and the path itself, innermost name first, when it can't resolve the owner.
+    if isinstance(obj.get("Property"), dict) and "Owner" in obj:
+        return short(obj["Property"])
+    if isinstance(obj.get("Path"), list):
+        return str(obj["Path"][0]) if obj["Path"] else "None"
+    name = obj.get("ObjectName", "")
+    m = re.fullmatch(r"\w+'(.*)'", name)
+    name = m.group(1) if m else name
+    return name.rsplit(":", 1)[-1].replace("Default__", "")
+
+
+def args_of(e):
+    return ", ".join(r(p) for p in e.get("Parameters", []))
+
+
+def text_const(v):
+    """An FScriptText, written as the engine macro that makes the same text.
+
+    CUE4Parse writes each part as an expression and leaves out the parts the
+    kind of text doesn't have, so the keys present tell the kind apart.
+    """
+    if not isinstance(v, dict):
+        return value_text(v)
+    if "TableIdString" in v:
+        return f"LOCTABLE({r(v['TableIdString'])}, {r(v.get('KeyString'))})"
+    if "KeyString" in v:
+        return f"NSLOCTEXT({r(v.get('Namespace'))}, {r(v['KeyString'])}, {r(v.get('SourceString'))})"
+    if isinstance(v.get("SourceString"), dict):
+        return r(v["SourceString"])
+    return value_text(v)
+
+
+def value_text(v):
+    if isinstance(v, dict):
+        if all(k in v for k in ("Rotation", "Translation", "Scale3D")):
+            return (f"Transform(rotation {value_text(v['Rotation'])}, translation {value_text(v['Translation'])}, "
+                    f"scale {value_text(v['Scale3D'])})")
+        if all(k in v for k in ("X", "Y", "Z", "W")):
+            return f"({v['X']}, {v['Y']}, {v['Z']}, {v['W']})"
+        if all(k in v for k in ("X", "Y", "Z")):
+            return f"({v['X']}, {v['Y']}, {v['Z']})"
+        if all(k in v for k in ("Pitch", "Yaw", "Roll")):
+            return f"(P {v['Pitch']}, Y {v['Yaw']}, R {v['Roll']})"
+        for key in ("SourceString", "LocalizedString", "CultureInvariantString", "Text"):
+            if isinstance(v.get(key), str):
+                return repr(v[key])
+        return json.dumps(v, ensure_ascii=False)
+    return repr(v) if isinstance(v, str) else str(v)
+
+
+VARIABLES = {"LocalVariable", "InstanceVariable", "LocalOutVariable", "DefaultVariable", "ClassSparseDataVariable"}
+CALLS = {"FinalFunction", "VirtualFunction", "CallMath", "LocalFinalFunction", "LocalVirtualFunction"}
+LETS = {"Let", "LetObj", "LetBool", "LetWeakObjPtr", "LetDelegate", "LetMulticastDelegate"}
+NUMBERS = {"IntConst", "FloatConst", "DoubleConst", "ByteConst", "IntConstByte", "SkipOffsetConst",
+           "Int64Const", "UInt64Const"}
+CASTS = {"ObjToInterfaceCast", "DynamicCast", "MetaCast", "CrossInterfaceCast", "InterfaceToObjCast"}
+# Markers and debugging hooks that produce no statement of their own.
+SILENT = {"EndOfScript", "Nothing", "NothingInt32", "EndFunctionParms", "Breakpoint", "Tracepoint",
+          "WireTracepoint", "InstrumentationEvent"}
+
+
+def r(e):
+    """Render one expression or statement as pseudocode."""
+    if e is None:
+        return ""
+    if not isinstance(e, dict) or "Token" not in e:
+        return short(e)
+    t = e["Token"].removeprefix("EX_")
+    if t in VARIABLES:
+        return short(e["Variable"])
+    if t in ("Context", "ClassContext"):
+        return f"{r(e['ObjectExpression'])}.{r(e['ContextExpression'])}"
+    if t == "Context_FailSilent":
+        return f"{r(e['ObjectExpression'])}?.{r(e['ContextExpression'])}"
+    if t in CALLS:
+        return f"{short(e['Function'])}({args_of(e)})"
+    if t == "CallMulticastDelegate":
+        return f"{r(e['Delegate'])}.Broadcast({args_of(e)})"
+    if t in LETS:
+        return f"{r(e.get('Variable', e.get('Property')))} = {r(e['Expression'])}"
+    if t == "LetValueOnPersistentFrame":
+        return f"{short(e['DestinationProperty'])} = {r(e['AssignmentExpression'])}"
+    if t == "Jump":
+        return f"goto {e['CodeOffset']}"
+    if t == "JumpIfNot":
+        return f"if not ({r(e['BooleanExpression'])}) goto {e['CodeOffset']}"
+    if t == "PushExecutionFlow":
+        return f"push {e['PushingAddress']}"
+    if t == "PopExecutionFlow":
+        return "pop"
+    if t == "PopExecutionFlowIfNot":
+        return f"if not ({r(e['BooleanExpression'])}) pop"
+    if t == "ComputedJump":
+        return f"goto ({r(e['CodeOffsetExpression'])})"
+    if t == "Skip":
+        return f"skip to {e.get('CodeOffset')} ({r(e.get('SkipExpression'))})"
+    if t == "Return":
+        return f"return {r(e.get('Expression'))}".rstrip()
+    if t in SILENT:
+        return ""
+    if t in NUMBERS:
+        return str(e["Value"])
+    if t == "IntZero":
+        return "0"
+    if t == "IntOne":
+        return "1"
+    if t in ("StringConst", "UnicodeStringConst", "NameConst"):
+        return repr(e["Value"])
+    if t in ("True", "False"):
+        return t.lower()
+    if t == "Self":
+        return "self"
+    if t in ("NoObject", "NoInterface"):
+        return "None"
+    if t == "ObjectConst":
+        return short(e["Value"])
+    if t in ("SoftObjectConst", "FieldPathConst"):
+        # The path is an expression, a string constant in the files seen.
+        v = e["Value"]
+        return r(v) if isinstance(v, dict) else short(v)
+    if t == "TextConst":
+        return text_const(e.get("Value"))
+    if t in ("VectorConst", "Vector3fConst", "RotationConst", "TransformConst"):
+        return value_text(e.get("Value"))
+    if t == "PropertyConst":
+        return short(e["Property"])
+    if t == "BitFieldConst":
+        return str(e["ConstValue"])
+    if t == "StructMemberContext":
+        return f"{r(e['StructExpression'])}.{short(e['Property'])}"
+    if t == "Cast":
+        return f"cast({r(e['Target'])})"
+    if t in CASTS:
+        return f"cast<{short(e.get('InterfaceClass'))}>({r(e['Target'])})"
+    if t == "InterfaceContext":
+        return r(e["InterfaceValue"])
+    if t == "BindDelegate":
+        return f"bind {r(e['Delegate'])} -> {r(e['ObjectTerm'])}.{e['FunctionName']}"
+    if t == "AddMulticastDelegate":
+        return f"{r(e['MulticastDelegate'])} += {r(e['Delegate'])}"
+    if t == "RemoveMulticastDelegate":
+        return f"{r(e['MulticastDelegate'])} -= {r(e['Delegate'])}"
+    if t == "ClearMulticastDelegate":
+        return f"{r(e['DelegateToClear'])}.Clear()"
+    if t == "InstanceDelegate":
+        return f"&{e['FunctionName']}"
+    if t == "SetArray":
+        return f"{r(e['AssigningProperty'])} = [{', '.join(r(x) for x in e['Elements'])}]"
+    if t == "SetSet":
+        return f"{r(e['SetProperty'])} = {{{', '.join(r(x) for x in e['Elements'])}}}"
+    if t == "SetMap":
+        pairs = ", ".join(f"{r(p['Key'])}: {r(p['Value'])}" for p in e["Values"])
+        return f"{r(e['MapProperty'])} = {{{pairs}}}"
+    if t == "ArrayConst":
+        return f"[{', '.join(r(x) for x in e['Values'])}]"
+    if t == "SetConst":
+        return f"{{{', '.join(r(x) for x in e['Elements'])}}}"
+    if t == "MapConst":
+        return "{" + ", ".join(f"{r(p['Key'])}: {r(p['Value'])}" for p in e["Values"]) + "}"
+    if t == "ArrayGetByRef":
+        return f"{r(e['ArrayVariable'])}[{r(e['ArrayIndex'])}]"
+    if t == "StructConst":
+        return f"{short(e['Struct'])}{{{', '.join(r(x) for x in e['Properties'])}}}"
+    if t == "SwitchValue":
+        cases = ", ".join(f"{r(c['CaseIndexValueTerm'])}: {r(c['CaseTerm'])}" for c in e["Cases"])
+        return f"switch({r(e['IndexTerm'])}) {{{cases}, default: {r(e['DefaultTerm'])}}}"
+    return f"<{e['Token']} {sorted(k for k in e if k not in ('Token', 'StatementIndex'))}>"
+
+
+CUT = "(CUE4Parse didn't read the function past here)"
+EVENTS_CUT = "(CUE4Parse didn't read every function, so events can be missing from this list)"
+
+
+def cut_short(f):
+    """Whether CUE4Parse failed to read the function, which it says only in its own log.
+
+    It writes the statements it read until then, without the token that ends every script, or leaves the
+    bytecode out, as it also does for a native function.
+    """
+    code = f.get("ScriptBytecode")
+    if code:
+        return code[-1].get("Token") != "EX_EndOfScript"
+    return "FUNC_Native" not in str(f.get("FunctionFlags"))
+
+
+class Script:
+    def __init__(self, path):
+        try:
+            exports = json.load(open(path, encoding="utf-8"))
+        except (OSError, ValueError) as err:
+            sys.exit(f"kismet-trace: {path}: {err}")
+        if not isinstance(exports, list):
+            sys.exit(f"kismet-trace: {path}: expected the list of exports CUE4Parse writes")
+        self.funcs = [e for e in exports if isinstance(e, dict) and e.get("Type") == "Function"]
+        if not any(f.get("ScriptBytecode") for f in self.funcs):
+            sys.exit(f"kismet-trace: {path}: no function has ScriptBytecode (export with ReadScriptData set and the "
+                     "right EGAME)")
+        self.cut = [f for f in self.funcs if cut_short(f)]
+        cut = [f["Name"] for f in self.cut]
+        if cut:
+            more = f" and {len(cut) - 5} more" if len(cut) > 5 else ""
+            print(f"kismet-trace: {path}: CUE4Parse didn't read {len(cut)} of {len(self.funcs)} functions to the end, so "
+                  f"the others can be wrong too (check EGAME): {safe(', '.join(cut[:5]))}{more}", file=sys.stderr)
+        self.uber = next((f for f in self.funcs if f["Name"].startswith("ExecuteUbergraph")), None)
+        self.entries = {}
+        for f in self.funcs:
+            entry = None if f is self.uber else stub_entry(f.get("ScriptBytecode") or [])
+            if entry is not None:
+                self.entries[f["Name"]] = entry
+        if self.uber:
+            # CUE4Parse leaves the bytecode out of a function it fails to read.
+            code = [s for s in self.uber.get("ScriptBytecode") or [] if is_offset(s.get("StatementIndex"))]
+            self.at = {s["StatementIndex"]: s for s in code}
+            order = [s["StatementIndex"] for s in code]
+            self.next = dict(zip(order, order[1:]))
+
+    def event_offset(self, name):
+        if name.isdigit():
+            return int(name), int(name)
+        if name in self.entries:
+            return name, self.entries[name]
+        hits = [n for n in self.entries if name.lower() in n.lower()]
+        if len(hits) == 1:
+            return hits[0], self.entries[hits[0]]
+        if not hits:
+            sys.exit(f"kismet-trace: no event named {name!r} (run `events` to list them)")
+        sys.exit(f"kismet-trace: {name!r} matches {len(hits)} events: " + safe(", ".join(sorted(hits)[:10])))
+
+
+# What an event stub holds besides the call: one copy per parameter (a Let when the
+# ubergraph frame isn't persistent) and the return.
+STUB_STATEMENTS = LETS | SILENT | {"LetValueOnPersistentFrame", "Return"}
+
+
+def stub_entry(code):
+    """Ubergraph offset an event stub starts at, or None for a function that isn't one.
+
+    The compiler makes each event a function that copies its parameters into
+    the ubergraph frame and calls ExecuteUbergraph with the offset
+    (CreateFunctionStubForEvent), so the stub grows with the parameters.
+    """
+    entry = None
+    for s in code:
+        t = s.get("Token", "").removeprefix("EX_")
+        params = s.get("Parameters") or [{}]
+        if (entry is None and t in CALLS and short(s.get("Function")).startswith("ExecuteUbergraph")
+                and params[0].get("Token") == "EX_IntConst" and is_offset(params[0].get("Value"))):
+            entry = params[0]["Value"]
+        elif t not in STUB_STATEMENTS:
+            return None
+    return entry
+
+
+def is_offset(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def pattern(text):
+    try:
+        return re.compile(text)
+    except re.error as err:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a regular expression: {err}") from None
+
+
+class FlowStacks:
+    """Flow stacks as numbers, the same for equal stacks, so a path costs the same at any depth."""
+
+    def __init__(self):
+        self.ids = {}
+        self.tops = [None]
+
+    def push(self, stack, address):
+        key = (stack, repr(address))
+        if key not in self.ids:
+            self.ids[key] = len(self.tops)
+            self.tops.append((address, stack))
+        return self.ids[key]
+
+
+def shown(text, hide):
+    return text and not any(h.search(text) for h in hide)
+
+
+def latent_resume(s, uber_name):
+    """Offset where a latent action (Delay and the like) resumes this event later, or None."""
+    found = []
+
+    def walk(e):
+        if isinstance(e, dict):
+            # The linkage, the first field, is written as a skip offset or an int.
+            if (e.get("Token") == "EX_StructConst" and short(e.get("Struct")) == "LatentActionInfo"
+                    and len(e.get("Properties", [])) >= 3
+                    and e["Properties"][0].get("Token") in ("EX_SkipOffsetConst", "EX_IntConst")
+                    and e["Properties"][2].get("Value") == uber_name):
+                found.append(e["Properties"][0]["Value"])
+            for v in e.values():
+                walk(v)
+        elif isinstance(e, list):
+            for v in e:
+                walk(v)
+
+    walk(s)
+    return found[0] if found else None
+
+
+def cmd_list(script, args):
+    wanted = set(args.functions)
+    names = {f["Name"] for f in script.funcs}
+    missing = wanted - names
+    if missing:
+        sys.exit(f"kismet-trace: no function named {', '.join(sorted(missing))}")
+    starts = {}
+    for name, off in script.entries.items():
+        starts.setdefault(off, []).append(name)
+    for f in script.funcs:
+        if wanted and f["Name"] not in wanted or not f.get("ScriptBytecode") and not cut_short(f):
+            continue
+        print(f"\n=== {safe(f['Name'])}")
+        for s in f.get("ScriptBytecode") or []:
+            idx = s.get("StatementIndex")
+            if f is script.uber and idx in starts:
+                print(f"\n  ---- entry {idx}: {safe(', '.join(sorted(starts[idx])))}")
+            text = r(s)
+            if shown(text, args.hide):
+                print(f"  [{safe(str(idx))}] {safe(text)}")
+        if cut_short(f):
+            print(f"  {CUT}")
+
+
+def cmd_events(script, args):
+    for name, off in sorted(script.entries.items(), key=lambda x: x[1]):
+        print(f"{off:8} {safe(name)}")
+    # An event stub that wasn't read has no offset, so it is left out of the list above.
+    if any(f is not script.uber and f["Name"] not in script.entries for f in script.cut):
+        print(EVENTS_CUT)
+
+
+def cmd_follow(script, args):
+    if not script.uber:
+        sys.exit("kismet-trace: the file has no ExecuteUbergraph function")
+    uber_name = script.uber["Name"]
+    if not script.at:
+        sys.exit(f"kismet-trace: {safe(uber_name)} has no bytecode in the export")
+    for arg in args.events:
+        name, start = script.event_offset(arg)
+        if start not in script.at:
+            sys.exit(f"kismet-trace: {start} is not a statement offset in {uber_name}")
+        print(f"\n######## {safe(str(name))} @ {start}")
+        printed = set()
+        # The same statement runs on with what the flow stack holds, so a path
+        # stops only where it was already followed with the same stack.
+        walked = set()
+        # A path found while walking statements already shown is printed only
+        # if it reaches one that isn't or resumes from its flow stack.
+        stacks = FlowStacks()
+        queue = [(start, 0, 0, "", True)]
+        steps = 0
+        while queue:
+            pc, stack, depth, why, always = queue.pop(0)
+            pad = "  " * depth
+            lines = [f"{pad}-- {why or 'path'} from {safe(repr(pc))}"]
+            news = resumes = 0
+            rejoined = False
+            while pc is not None and steps < MAX_STEPS:
+                steps += 1
+                # Jump targets come from the file and can be any JSON value.
+                if not is_offset(pc) or pc not in script.at:
+                    lines.append(f"{pad}   {safe(repr(pc))} is not a statement offset, not followed")
+                    news += 1
+                    break
+                if (pc, stack) in walked:
+                    if not rejoined:
+                        lines.append(f"{pad}   (continues as already shown at {pc})")
+                    break
+                walked.add((pc, stack))
+                new = pc not in printed
+                if new and rejoined:
+                    lines.append(f"{pad}   then {pc}, from this path's flow stack")
+                    rejoined = False
+                elif not new and not rejoined:
+                    lines.append(f"{pad}   (continues as already shown at {pc})")
+                    rejoined = True
+                printed.add(pc)
+                news += new
+
+                def say(text):
+                    if new:
+                        lines.append(f"{pad}   [{pc}] {text}")
+
+                s = script.at[pc]
+                t = s["Token"]
+                if t == "EX_Jump":
+                    pc = s["CodeOffset"]
+                    continue
+                if t == "EX_PushExecutionFlow":
+                    stack = stacks.push(stack, s["PushingAddress"])
+                    pc = script.next.get(pc)
+                    continue
+                if t in ("EX_PopExecutionFlow", "EX_PopExecutionFlowIfNot"):
+                    conditional = t == "EX_PopExecutionFlowIfNot"
+                    condition = f"if not ({safe(r(s['BooleanExpression']))}) " if conditional else ""
+                    top = stacks.tops[stack]
+                    if top and rejoined:
+                        lines.append(f"{pad}   [{pc}] {condition}pop -> {safe(repr(top[0]))}, "
+                                     "from this path's flow stack")
+                        resumes += 1
+                    if conditional:
+                        say(f"{condition}-> end of this flow")
+                        if top:
+                            queue.append((*top, depth + 1, "after the flow ends, path", new))
+                        pc = script.next.get(pc)
+                        continue
+                    if not top:
+                        say("end")
+                        break
+                    rejoined = False
+                    pc, stack = top
+                    continue
+                if t == "EX_JumpIfNot":
+                    say(f"if not ({safe(r(s['BooleanExpression']))}) -> branch {safe(repr(s['CodeOffset']))}")
+                    queue.append((s["CodeOffset"], stack, depth + 1, "branch", new))
+                    pc = script.next.get(pc)
+                    continue
+                if t == "EX_ComputedJump":
+                    say(f"{safe(r(s))} (target computed at run time, not followed)")
+                    break
+                if t in ("EX_Return", "EX_EndOfScript"):
+                    say("return")
+                    break
+                text = r(s)
+                if shown(text, args.hide):
+                    say(safe(text))
+                resume = latent_resume(s, uber_name)
+                if resume is not None and resume in script.at:
+                    queue.append((resume, 0, depth + 1, "resumes later", new))
+                pc = script.next.get(pc)
+            if pc is None and news:
+                lines.append(f"{pad}   {CUT}")
+            # A path found in code already shown is printed when it runs something new or resumes
+            # from its flow stack, which is where it can differ from the paths shown.
+            if always or news or resumes:
+                print("\n".join(lines))
+            if steps >= MAX_STEPS:
+                print(f"kismet-trace: stopped after {MAX_STEPS} statements", file=sys.stderr)
+                break
+
+
+def main():
+    head, tail = __doc__.split("\n\n", 1)
+    ap = argparse.ArgumentParser(prog="kismet-trace", description=head, epilog=tail,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True, metavar="command")
+
+    def common(p):
+        p.add_argument("file", help="CUE4Parse JSON export of a blueprint, map or class")
+        p.add_argument("--hide", action="append", default=[], metavar="REGEX", type=pattern,
+                       help="leave out statements matching REGEX (repeatable), such as DoOnce bookkeeping")
+
+    p = sub.add_parser("list", help="print functions as pseudocode",
+                       description="Print each function with bytecode as pseudocode, one statement per "
+                                   "line with its offset. In the ubergraph, the offset where each event "
+                                   "starts is marked with the event's name.")
+    common(p)
+    p.add_argument("functions", nargs="*", metavar="function", help="exact function name")
+    p.set_defaults(func=cmd_list)
+
+    p = sub.add_parser("events", help="list event functions and their ubergraph offsets")
+    common(p)
+    p.set_defaults(func=cmd_events)
+
+    p = sub.add_parser("follow", help="print the statements an event runs",
+                       description="Start at the ubergraph offset of each event, follow jumps and the "
+                                   "execution flow stack and print each path once. The target of every "
+                                   "`if not (...)` is printed afterwards as its own branch, and the point "
+                                   "where a latent action such as Delay resumes as a later path. A "
+                                   "statement already printed is not repeated, and a path that reaches "
+                                   "one goes on with what its flow stack holds.")
+    common(p)
+    p.add_argument("events", nargs="+", metavar="event", help="event name, part of one, or an offset")
+    p.set_defaults(func=cmd_follow)
+
+    args = ap.parse_args()
+    try:
+        args.func(Script(args.file), args)
+    except RecursionError:
+        sys.exit(f"kismet-trace: {args.file}: nested too deep to read")
+    except (AttributeError, KeyError, TypeError) as err:
+        sys.exit(f"kismet-trace: {args.file}: not in the form CUE4Parse writes ({type(err).__name__}: {err})")
+
+
+def reader_stopped(error):
+    """Whether the reader of the output, such as head, stopped early. Windows can report it as EINVAL, without the
+    file name that a failed open has."""
+    return isinstance(error, BrokenPipeError) or (
+        sys.platform == "win32" and isinstance(error, OSError) and error.errno == 22 and error.filename is None)
+
+
+if __name__ == "__main__":
+    # The output is UTF-8 on every system, since a pipe on Windows would take the ANSI code page. The encoding and
+    # the error handler that PYTHONIOENCODING asks for are kept. A character that the encoding lacks prints as its
+    # escape unless a handler was asked for, and always in stderr, as in Python, so that no message is lost.
+    encoding, _, handler = os.environ.get("PYTHONIOENCODING", "").partition(":")
+    for name, errors in (("stdout", handler), ("stderr", "")):
+        if getattr(sys, name) is None:  # the caller closed it
+            setattr(sys, name, open(os.devnull, "w"))
+        getattr(sys, name).reconfigure(encoding=encoding or "utf-8", errors=errors or "backslashreplace")
+    try:
+        try:
+            status = main()
+        except SystemExit as stop:
+            status = stop.code
+        print(end="", flush=True)
+    except OSError as error:
+        if not reader_stopped(error):
+            raise
+        status = 141  # what a shell reports for a program that SIGPIPE ends
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                stream.flush()
+            except OSError:
+                os.dup2(os.open(os.devnull, os.O_WRONLY), stream.fileno())
+    sys.exit(status)

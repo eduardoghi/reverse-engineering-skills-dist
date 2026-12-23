@@ -1,0 +1,1337 @@
+#!/usr/bin/env python3
+"""Read programs written in HSP (Hot Soup Processor) without running them.
+
+  hsp-unpack list FILE
+  hsp-unpack script FILE [--dump OUT] [--encoding ENCODING] [--metadata-encoding ENCODING]
+  hsp-unpack disasm FILE [--hsp-version VERSION] [--encoding ENCODING] [--metadata-encoding ENCODING]
+  hsp-unpack extract FILE DIR
+
+An HSP program is a stock runtime with a DPMX archive appended to it, so the PE on
+its own says nothing about what the program does and the overlay looks like a hidden
+payload. The logic sits in start.ax inside that archive. `list` prints the files of
+the archive, with the ones encrypted by #epack marked, start.ax among them. `script`
+reads a standalone AX or decodes start.ax from an archive. It prints DLL imports,
+COM interfaces and vtable slots, #regcmd plug-ins, module names and text from DS.
+`disasm` lists bytecode tokens with typed operands and static targets. `extract` writes the
+files under DIR, with start.ax decoded. The cipher of #epack isn't in the public source
+of HSP, so an encrypted file is written as stored, with .encrypted added to its name.
+
+Standalone AX files from HSP 3.7 are supported. Its DPM2 archives require a
+different reader.
+OpenHSP 3.6 can emit a different AX layout on Linux x86-64, outside this reader's support.
+
+start.ax can be scrambled with a key of two bytes, which is recovered from the HSP3
+magic that every script starts with. When two keys decode it, the one that the runtime makes from
+its options is used, and without these options the script is refused.
+
+The runtime opens the archive that its options point to. That is checked for the
+official runtimes. One with changed code or data can still open something else.
+
+Everything in the file is treated as untrusted. Strings are escaped before printing
+and names can't leave DIR.
+"""
+import argparse
+import os
+import re
+import struct
+import sys
+from array import array
+from bisect import bisect_left, bisect_right
+from collections import namedtuple
+from pathlib import Path
+from uuid import UUID
+
+ARCHIVE_ID = b"DPMX"
+SCRIPT_ID = b"HSP3"
+START_SCRIPT = b"start.ax\0"
+ENTRY_SIZE = 32
+HEADER_SIZE, PLUGIN_HEADER_SIZE, EXTENDED_HEADER_SIZE = 80, 96, 112
+TOTAL_SIZE = 12
+LIBDAT = struct.Struct("<iiii")
+STRUCTDAT = struct.Struct("<hh6i")
+STRUCTPRM = struct.Struct("<hhi")
+HPIDAT = struct.Struct("<hhiii")
+# HSPHED section names, directory offsets and widths of fixed-width records.
+AX_SECTIONS = (
+    ("CS", 16, 2), ("DS", 24, 1), ("OT", 32, 4), ("DI", 40, 1),
+    ("LIBDAT", 48, LIBDAT.size), ("FINFO", 56, STRUCTDAT.size),
+    ("MINFO", 64, STRUCTPRM.size), ("FINFO2", 72, 1),
+    ("HPIDAT", 80, HPIDAT.size), ("SR", 96, 1), ("EXOPT", 104, 4),
+)
+LIBDAT_NONE, LIBDAT_DLL, LIBDAT_MODULE, LIBDAT_COM = 0, 1, 3, 4
+DLL_SUBIDS = {-3, -5}
+# The runtime changes the subid after binding. These values are invalid on disk.
+DLL_BOUND_SUBIDS = {-4, -6}
+MODULE_COMMAND, MODULE_FUNCTION, MODULE_STRUCT = -1, -2, -3
+MODULE_FUNCTIONS = {MODULE_COMMAND, MODULE_FUNCTION, MODULE_STRUCT}
+SUBID_COM, COM_OBJECT_PARAM = -7, -12
+IID_SIZE = 16
+DOUBLE_SIZE = 8
+GUID_TEXT = re.compile(r"\{[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}\}")
+BOOT_OPTION, BOOTOPT_RUNTIME, BOOTOPT_UTF8 = 88, 0x1000, 0x20000
+UTF8_RUNTIMES = {b"hsp3utf", b"hsp3utf.exe", b"hsp3utf.hrt"}
+EXOPT_DSINDEX, EXOPT_VARFIX = 1, 2
+VARFIX_TYPES = {1, 2, 3, 4, 5}
+PLUGIN_LOADED = 0
+# The flag of an entry the runtime decrypts as it reads it (d_fenc in dpmread.cpp).
+ENCRYPTED_SUFFIX = ".encrypted"
+# The FPACK header of HSP 3.7 (HFPHED in filepack.h), the ID, the file count and the tables.
+PACK2_ID = b"DPM2"
+PACK2_HEADER = 32
+PACK2_REFUSED = "this is a DPM2 archive, the format of HSP 3.7, which this doesn't read"
+WINDOWS_DEVICES = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"} | {
+    f"{device}{suffix}" for device in ("COM", "LPT") for suffix in "0123456789¹²³"}
+
+
+class HspError(Exception):
+    pass
+
+
+class InstructionProblem(HspError):
+    """An operand problem confined to one instruction, which the listing marks and continues past."""
+
+
+Entry = namedtuple("Entry", "name encrypted offset size cipher")
+Function = namedtuple("Function", "library subid param_start param_count name stack_size target flags")
+# Token values follow OpenHSP hsp3struct.h and hspvar_core.h. The notices are in hsp-opcodes.tsv.
+MARK, VAR, STRING, DNUM, INUM, STRUCT, XLABEL, LABEL = range(8)
+EXTSYSVAR, CMPCMD, MODCMD, INTFUNC, SYSVAR, PROGCMD, DLLFUNC, DLLCTRL = range(10, 18)
+TOKEN_TYPES = (
+    "MARK", "VAR", "STRING", "DNUM", "INUM", "STRUCT", "XLABEL", "LABEL",
+    "INTCMD", "EXTCMD", "EXTSYSVAR", "CMPCMD", "MODCMD", "INTFUNC", "SYSVAR", "PROGCMD", "DLLFUNC", "DLLCTRL",
+)
+TYPE_MASK = 0x0fff
+SINGLE, STATEMENT, ARGUMENT, WIDE = 0x1000, 0x2000, 0x4000, 0x8000
+TOKEN_FLAGS = ((SINGLE, "single"), (STATEMENT, "statement"), (ARGUMENT, "argument"), (WIDE, "wide"))
+OPERAND_ONLY = {MARK, STRING, DNUM, INUM, XLABEL, LABEL, EXTSYSVAR, INTFUNC, SYSVAR}
+# Required operand positions from the OpenHSP statement handlers. Positions absent
+# from a signature may use runtime defaults. See the notices in hsp-opcodes.tsv.
+REQUIRED_OPERANDS = {
+    **dict.fromkeys(("goto", "gosub", "break", "repeat", "continue", "dim", "sdim", "foreach",
+                     "delmod", "mref", "run", "mcall", "varprop", "strexchange"), (0,)),
+    **dict.fromkeys(("foreach-check", "dimtype", "dup", "newmod", "newlab"), (0, 1)),
+    "dupptr": (0, 1, 2), "exgoto": (0, 3),
+    **dict.fromkeys(("onexit", "onerror", "onkey", "onclick", "oncmd", "exist", "delete",
+                     "mkdir", "chdir", "memfile", "poke", "wpoke", "lpoke", "chdpm", "memexpand",
+                     "memset", "notesel", "noteadd", "noteload", "notesave", "noteget",
+                     "sortval", "sortstr", "sortnote", "sortget"), (0,)),
+    **dict.fromkeys(("dirlist", "bload", "bsave", "bcopy", "getstr", "memcpy", "split", "setease"), (0, 1)),
+    "strrep": (0, 1, 2),
+    **dict.fromkeys(("exec", "mmload", "mci", "title", "font", "picload", "bmpsave", "getkey",
+                     "input", "mesbox", "stick", "celload", "mmstat"), (0,)),
+    **dict.fromkeys(("button", "chkbox"), (0, 1)),
+    **dict.fromkeys(("listbox", "combox"), (0, 2)),
+    "layerobj": (3,),
+    **dict.fromkeys(("newcom", "delcom"), (0,)),
+    **dict.fromkeys(("cnvstow", "axobj", "winobj", "comevarg", "sarrayconv", "cnvstoa"), (0, 1)),
+    "querycom": (0, 1, 2), "comevent": (0, 1, 3),
+}
+# The compiler places the internal loop label or mcall receiver immediately
+# before the first comma-delimited operand.
+UNSEPARATED_FIRST_OPERAND = {"break", "repeat", "continue", "foreach", "foreach-check", "mcall"}
+JUMP_MODES = {"button", "onexit", "onerror", "onkey", "onclick", "oncmd"}
+CALCULATIONS = ("add", "sub", "mul", "div", "mod", "and", "or", "xor",
+                "eq", "ne", "gt", "lt", "ge", "le", "shr", "shl")
+MARKS = {ord(char): char for char in "()[]?"}
+COM_FINFO_OFFSET = 0x1000
+STRUCT_TAG = -5
+THISMOD = 0xffffffff
+HSP_VERSIONS = ("3.51", "3.6", "3.7")
+# The options of the runtime (optmes in hsp3win.cpp and hsp3cl.cpp), which the tool that packs a program fills in. A
+# runtime with one of these letters still in place opens a file beside it. The offset of the archive, less 0x10000,
+# follows in decimal, then the window size, the checksum and the key, each in its own place. No official runtime reads
+# fewer than four of them.
+OPTIONS_SIZE = 36
+UNPACKED_OPTIONS = b"HSPHED~~"
+OPTIONS_FIELDS = (*range(8), 9, 17, 20, 23, 26, 29, 32)
+OPTIONS_READ_BY_ALL = {0, 9, 29, 32}
+SECTION_CODE, SECTION_WRITABLE = 0x20000000, 0x80000000
+CODE_LIMIT = 4 << 20
+# What starts also depends on two texts in the data of the runtime. The letters that it compares with the options are less
+# 48 each, and its code names them near the first use of the options. The letters of the name of the script are less 40
+# each. The code names it right before it checks their sum, which other names have too.
+OPTIONS_LETTERS = bytes(letter - 48 for letter in UNPACKED_OPTIONS)
+OPTIONS_LETTERS_REACH = 64
+SCRIPT_NAME = bytes(letter - 40 for letter in b"START.AX")
+SCRIPT_NAME_SUM = 0x6cced385
+SCRIPT_NAME_REACH = 512
+# Archives whose script is looked at. Any more of them count as they are.
+CHECKED_SCRIPTS = 4096
+SECTION_LIMIT = 96
+LISTED_ARCHIVES = 16
+Token = namedtuple("Token", "offset header kind value skip")
+
+
+def escape(text):
+    """Keep names from the file from reaching the terminal as control sequences."""
+    return "".join(char if char == "\\" or char.isprintable() else f"\\u{ord(char):04x}" for char in text)
+
+
+def startable_archives(data):
+    """Yield the offset and the ID of each archive that the runtime could start.
+
+    The runtime doesn't look for the archive. It opens the offset that its options hold and takes start.ax from the
+    table there (dpmread.cpp up to HSP 3.6, filepack.cpp in 3.7). A file can write those options in a way this
+    wouldn't find, so each place with an ID and that name in its table counts, whatever else its header says. The code
+    of the runtime has the ID too, with bytes after it that can pass for a table as long as the file, so the entry of a
+    DPMX also has to lead to a script, plain or scrambled.
+    """
+    checked = 0
+    names = [match.start() for match in re.finditer(re.escape(START_SCRIPT), data)]
+    columns = {}
+    for name in names:
+        columns.setdefault(name % ENTRY_SIZE, []).append(name)
+    for match in re.finditer(ARCHIVE_ID + b"|" + PACK2_ID, data):
+        pos, magic = match.start(), match[0]
+        if pos + 16 > len(data):
+            break
+        _, count, table_end = struct.unpack_from("<III", data, pos + 4)
+        if magic == ARCHIVE_ID:
+            first, end, column = pos + 16, pos + 16 + count * ENTRY_SIZE, columns.get((pos + 16) % ENTRY_SIZE, [])
+        else:
+            first, end, column = pos + PACK2_HEADER, pos + table_end, names
+        found = bisect_left(column, first)
+        if found == len(column) or column[found] >= end:
+            continue
+        if magic == ARCHIVE_ID:
+            checked += 1
+            if checked <= CHECKED_SCRIPTS and not leads_to_script(data, pos, column[found]):
+                continue
+        yield pos, magic
+
+
+def leads_to_script(data, pos, entry):
+    """Whether some key turns the first bytes that the entry of an archive points to into the ID of a script."""
+    if entry + ENTRY_SIZE > len(data):
+        return False
+    # The runtime adds them in 32 bits.
+    start = pos + sum(struct.unpack_from("<I", data, at)[0] for at in (pos + 4, entry + 24)) & 0xFFFFFFFF
+    stored = data[start:start + len(SCRIPT_ID)]
+    return stored == SCRIPT_ID or any(script_tables(stored))
+
+
+def read_archive(data, chosen=None):
+    """Return the entries of the DPMX archive that the runtime opens, or of the chosen one, and where their data starts."""
+    if chosen is not None and data[chosen:chosen + len(ARCHIVE_ID)] != ARCHIVE_ID:
+        raise HspError(f"there is no DPMX archive at {chosen:#x}")
+    archives = list(startable_archives(data)) if chosen is None else [(chosen, ARCHIVE_ID)]
+    if len(archives) > 1:
+        more = f" and {len(archives) - LISTED_ARCHIVES} more" if len(archives) > LISTED_ARCHIVES else ""
+        raise HspError("the runtime opens one archive and this file has more than one with start.ax, so the others may be "
+                       "decoys or belong to another program inside this one. Look at each of them with --archive=OFFSET, at "
+                       + ", ".join(f"{pos:#x}" for pos, _ in archives[:LISTED_ARCHIVES]) + more)
+    if archives and archives[0][1] == PACK2_ID:
+        raise HspError(PACK2_REFUSED)
+    options = None
+    if archives and data[:2] == b"MZ":
+        block = runtime_options(data)
+        options = data[block:block + OPTIONS_SIZE] if block is not None else None
+    if archives and chosen is None and data[:2] == b"MZ":
+        if options is None:
+            raise HspError("the runtime was compressed or changed, or isn't an official one, so the archive at "
+                           f"{archives[0][0]:#x} may not be what it starts. Look at it with --archive=OFFSET")
+        if opened_offset(options) != archives[0][0]:
+            raise HspError(f"the options of the runtime don't point to the archive at {archives[0][0]:#x}, so it may start "
+                           "another file, such as a start.ax or a data.dpm beside it")
+        if not adds_up(data, archives[0][0], options):
+            raise HspError(f"the archive at {archives[0][0]:#x} doesn't add up to the checksum in the options of the "
+                           "runtime, so the program stops before its script. Look at it with --archive=OFFSET")
+    if not archives:
+        # Without start.ax nothing here runs, but the files can still be listed.
+        archives = [(pos, ARCHIVE_ID) for pos in plain_archives(data)][:1]
+    if not archives:
+        raise HspError(PACK2_REFUSED if has_pack2(data) else "no DPMX archive found, this isn't an HSP executable")
+    pos = archives[0][0]
+    data_offset, count, names = struct.unpack_from("<III", data, pos + 4)
+    if pos + 16 + count * ENTRY_SIZE > len(data):
+        raise HspError("the table of the archive runs past the end of the file")
+    key = None
+    if options and opened_offset(options) == pos:
+        key, = struct.unpack_from("<I", options, 32)
+    # What follows the header, the table and the long names counts for the key, wherever the header says that the data is.
+    data_size = len(data) - pos - 16 - names - count * ENTRY_SIZE
+    entries = []
+    for index in range(count):
+        raw = data[pos + 16 + index * ENTRY_SIZE:pos + 16 + (index + 1) * ENTRY_SIZE]
+        name = raw[:16].split(b"\0")[0].decode("latin1")
+        encrypted, offset, size = struct.unpack_from("<III", raw, 20)
+        if pos + data_offset + offset + size > len(data):
+            raise HspError(f"{escape(name)} runs past the end of the file")
+        cipher = None if key is None else (key, data_size, encrypted)
+        entries.append(Entry(name, bool(encrypted), pos + data_offset + offset, size, cipher))
+    return entries
+
+
+def plain_archives(data):
+    """Offset of each DPMX whose first word is the size of its table, which tells it from the same bytes elsewhere."""
+    for match in re.finditer(ARCHIVE_ID, data):
+        pos = match.start()
+        table_size, count = struct.unpack_from("<II", data, pos + 4) if pos + 12 <= len(data) else (0, 0)
+        if count and table_size == 16 + count * ENTRY_SIZE and pos + table_size <= len(data):
+            yield pos
+
+
+def runtime_options(data):
+    """Offset of the options that the code of the runtime reads, or None when the code doesn't settle it or when the data
+    beside them makes it start something else.
+
+    The options sit at a fixed address, so the code names the address of each field. What the bytes there look like
+    proves nothing, since whoever edits the file can leave a normal block somewhere else.
+    """
+    try:
+        header, = struct.unpack_from("<I", data, 60)
+        if data[header:header + 4] != b"PE\0\0":
+            return None
+        count, optional_size, magic = (struct.unpack_from("<H", data, header + at)[0] for at in (6, 20, 24))
+        entry, = struct.unpack_from("<I", data, header + 40)
+        image_base, alignment = struct.unpack_from("<II", data, header + 52)
+        table = header + 24 + optional_size
+        sections = [struct.unpack_from("<IIII12xI", data, table + 40 * index + 8) for index in range(count)]
+    except struct.error:
+        return None
+    # Below a page the loader maps the file as it is, which no official runtime uses.
+    if magic not in (0x10b, 0x20b) or alignment < 0x1000 or count > SECTION_LIMIT:
+        return None
+    code, writable, loaded, mapped = None, [], [], 0
+    for virtual, address, size, raw, flags in sections:
+        if address < mapped:
+            return None
+        # The loader rounds the offset of a section down to a disk sector and maps whole pages.
+        raw &= ~511
+        size = min(size, virtual + 0xfff & ~0xfff) if virtual else size
+        mapped = address + size
+        loaded.append((address, mapped, raw))
+        if flags & SECTION_CODE:
+            # An official runtime has one, where it starts. Another one could name whatever suits a decoy and never run.
+            if code or size > CODE_LIMIT or not address <= entry < address + size:
+                return None
+            code = address, data[raw:raw + size]
+        elif flags & SECTION_WRITABLE:
+            writable.append((address, mapped, raw))
+    if not code or not writable:
+        return None
+    first, last = writable[0][0], writable[-1][1]
+    base = image_base if magic == 0x10b else None
+    address, body = code
+    named = set(named_addresses(address, body, base, first, last))
+
+    def text_at(address, size):
+        text = bytearray(size)
+        for start, end, raw in loaded:
+            low, high = max(start, address), min(end, address + size)
+            if low < high:
+                part = data[raw + low - start:raw + high - start]
+                text[low - address:low - address + len(part)] = part
+        return bytes(text)
+
+    # Four bytes of code can look like an address that it doesn't use, so what tells the name is its sum.
+    at = max(0, body.find(struct.pack("<I", SCRIPT_NAME_SUM)))
+    near = max(0, at - SCRIPT_NAME_REACH)
+    texts = {text_at(name, SCRIPT_NAME_REACH).split(b"\0")[0]
+             for name in named_addresses(address + near, body[near:at], base, loaded[0][0], mapped)}
+    if {text for text in texts if script_name_sum(text) == SCRIPT_NAME_SUM} != {SCRIPT_NAME}:
+        return None
+    blocks = {}
+    ordered = sorted(named)
+    for start, end, raw in writable:
+        for address in ordered[bisect_left(ordered, start):bisect_right(ordered, end - OPTIONS_SIZE)]:
+            if all(address + field in named for field in OPTIONS_READ_BY_ALL):
+                blocks[address] = (sum(address + field in named for field in OPTIONS_FIELDS), raw + address - start)
+    if not blocks:
+        return None
+    # The addresses of the fields can also fit a block a few bytes away, with fewer of them.
+    best = max(blocks, key=lambda address: blocks[address][0])
+    if any(address != best and (fields == blocks[best][0] or abs(address - best) >= OPTIONS_SIZE)
+           for address, (fields, _) in blocks.items()):
+        return None
+    if base is not None:
+        # The letters are right before the options, unless the code has them, as in 64 bits.
+        at = body.find(struct.pack("<I", base + best))
+        letters = struct.pack("<I", base + best - len(OPTIONS_LETTERS) & 0xffffffff)
+        if (letters in body[max(0, at - OPTIONS_LETTERS_REACH):at + OPTIONS_LETTERS_REACH]
+                and text_at(best - len(OPTIONS_LETTERS), len(OPTIONS_LETTERS)) != OPTIONS_LETTERS):
+            return None
+    return blocks[best][1]
+
+
+def script_name_sum(text):
+    total = 0
+    for letter in text:
+        total = total * 17 + (letter + 40 & 0xFF) & 0xFFFFFFFF
+    return total
+
+
+def named_addresses(address, body, image_base, first, last):
+    """Yield the addresses from first to last that the code in body, loaded at address, may name. image_base is None in 64
+    bits, where they count from the end of the instruction."""
+    for shift in range(4):
+        words = array("I", body[shift:shift + (len(body) - shift) // 4 * 4])
+        if sys.byteorder == "big":
+            words.byteswap()
+        if image_base is not None:
+            low, high = image_base + first, image_base + last
+            yield from (word - image_base for word in words if low <= word < high)
+            continue
+        for index, word in enumerate(words):
+            name = (address + shift + 4 * index + 4 + word) & 0xffffffff
+            # The ModRM byte comes right before the operand.
+            if first <= name < last and shift + index and body[shift + 4 * index - 1] & 0xc7 == 5:
+                yield name
+
+
+def opened_offset(options):
+    """Offset of the archive that the runtime opens with these options, or None if it opens a file beside it or if they
+    don't hold the whole number."""
+    # The tool that packs a program leaves zeros here. Any other byte could match a letter that the loader changes.
+    if len(options) < OPTIONS_SIZE or any(options[:len(UNPACKED_OPTIONS)]):
+        return None
+    # The runtime reads on past the options when the number doesn't end in them.
+    number = re.match(rb"[ \t-\r]*([+-]?\d+)\D", options[9:])
+    return int(number[1]) + 0x10000 if number else None
+
+
+def adds_up(data, pos, options):
+    """Whether the runtime takes the archive, which it does if every byte from there to the end of the file adds up to the
+    checksum in its options (dpm_ini in dpmread.cpp and filepack.cpp)."""
+    checksum, key = struct.unpack_from("<HxI", options, 29)
+    return (sum(memoryview(data)[pos:]) + (key >> 24) // 7 * (len(data) - pos)) & 0xFFFF == checksum
+
+
+def has_pack2(data):
+    for match in re.finditer(PACK2_ID, data):
+        pos = match.start()
+        count, strings, files = struct.unpack_from("<iii", data, pos + 4) if pos + 16 <= len(data) else (0, 0, 0)
+        if 0 < count and 0 < strings < len(data) - pos and 0 < files < len(data) - pos:
+            return True
+    return False
+
+
+def script_tables(stored):
+    """Yield the table that undoes the scrambling of start.ax for each key that turns its first bytes into the ID.
+
+    Each byte is the difference from the last, hidden with two keys. The runtime of HSP up to 3.2 subtracts one of them
+    and then applies the other with xor, and later ones do it in the other order.
+    """
+    if len(stored) < len(SCRIPT_ID):
+        return
+    pairs = [(stored[at], (SCRIPT_ID[at] - SCRIPT_ID[at - 1]) & 0xFF) for at in range(1, len(SCRIPT_ID))]
+    for xor_key in range(256):
+        key = (stored[0] ^ xor_key) - SCRIPT_ID[0]
+        if all((value ^ xor_key) - key & 0xFF == step for value, step in pairs):
+            yield bytes((value ^ xor_key) - key & 0xFF for value in range(256))
+        key = stored[0] - (SCRIPT_ID[0] ^ xor_key)
+        if all((value - key & 0xFF) ^ xor_key == step for value, step in pairs):
+            yield bytes((value - key & 0xFF) ^ xor_key for value in range(256))
+
+
+def runtime_tables(key, data_size, flag):
+    """Yield the table that the runtime makes for a file from the key in its options, the size of all the files and the
+    flag of the entry, first as HSP up to 3.2 does and then as later ones do.
+
+    The public source leaves this out. It was read in the code of official runtimes.
+    """
+    key, flag = key.to_bytes(4, "little"), flag.to_bytes(4, "little")
+    if key == b"\xff\xff\xff\xff":
+        xor_seed, seed = 0xAA, 0x55
+    else:
+        xor_seed, seed = key[0] * key[2] // 3 ^ data_size, key[1] * key[3] // 5 ^ data_size ^ 0xAA
+    for older, xor_step, step in ((True, 0x55, 0xAA), (False, 0x5A, 0xA5)):
+        xor_key = xor_seed + (flag[0] + xor_step ^ flag[2]) & 0xFF
+        last = seed + (flag[1] + step ^ flag[3]) & 0xFF
+        yield bytes((value - last & 0xFF) ^ xor_key if older else (value ^ xor_key) - last & 0xFF for value in range(256))
+
+
+def unscramble(blob, table):
+    """Undo the transform of start.ax, where each byte encodes a difference from the last."""
+    out = bytearray(len(blob))
+    previous = 0
+    for index, value in enumerate(blob.translate(table)):
+        previous = (previous + value) & 0xFF
+        out[index] = previous
+    return bytes(out)
+
+
+def decode_script(blob, cipher=None):
+    """Return the plain script, with the key that the runtime makes from cipher or, without a cipher that decodes it, with
+    the key that the known start of the script gives.
+
+    The ID alone leaves a few candidates, so the size in the header has to match too.
+    """
+    if len(blob) < HEADER_SIZE:
+        raise HspError("the script is too short to hold a header")
+    if blob[:4] == SCRIPT_ID:
+        return blob
+    for tables in (runtime_tables(*cipher) if cipher else (), script_tables(blob)):
+        scripts = set()
+        for table in set(tables):
+            header = unscramble(blob[:HEADER_SIZE], table)
+            if header.startswith(SCRIPT_ID) and struct.unpack_from("<I", header, TOTAL_SIZE)[0] == len(blob):
+                scripts.add(unscramble(blob, table))
+        if len(scripts) > 1:
+            raise HspError("start.ax decodes to more than one script, and this can't tell which of them the runtime starts")
+        if scripts:
+            return scripts.pop()
+    raise HspError("start.ax doesn't decode to an HSP3 script with this transform")
+
+
+def choose_encoding(candidates, utf8_hint, description="DS text candidates"):
+    """Choose an encoding for the report and describe any uncertainty."""
+    preferred = "utf-8" if utf8_hint else "cp932"
+    non_ascii = [item for item in candidates if not item.isascii()]
+    if not non_ascii:
+        return preferred, None
+
+    valid = []
+    for encoding in ("cp932", "utf-8"):
+        try:
+            for item in non_ascii:
+                item.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+        valid.append(encoding)
+    if len(valid) == 1:
+        if utf8_hint and valid[0] == "cp932":
+            return "cp932", f"the AX suggests UTF-8 but {description} fit only CP932"
+        return valid[0], None
+    if valid:
+        return preferred, f"ambiguous AX encoding. {description} fit CP932 and UTF-8. Using {preferred}"
+    return preferred, f"{description} fit neither CP932 nor UTF-8 throughout. Using {preferred} with replacement"
+
+
+class Script:
+    """Validated sections and metadata of a decoded AX."""
+
+    def __init__(self, data, encoding="auto", metadata_encoding="auto"):
+        self.data = data
+        self.sections = self._read_sections()
+        self.segment = bytes(self.section("DS"))
+        boot, runtime = self._boot_options()
+        runtime_name = self._runtime_name(runtime) if boot & BOOTOPT_RUNTIME else b""
+        self.libraries = list(LIBDAT.iter_unpack(self.section("LIBDAT")))
+        self.functions = [Function(*record) for record in STRUCTDAT.iter_unpack(self.section("FINFO"))]
+        self.parameters = list(STRUCTPRM.iter_unpack(self.section("MINFO")))
+        self.plugin_records = list(HPIDAT.iter_unpack(self.section("HPIDAT")))
+        self.iids = self._read_iids()
+        self.metadata = self._validate_records()
+        self._validate_extra_options()
+        self.utf8_hint = bool(boot & BOOTOPT_UTF8) or runtime_name in UTF8_RUNTIMES
+        self.encoding, self.encoding_warning = encoding, None
+        self.metadata_encoding, self.metadata_encoding_warning = metadata_encoding, None
+        if metadata_encoding == "auto":
+            # PutDSBuf does not request the runtime string conversion used by PutDS.
+            self.metadata_encoding, self.metadata_encoding_warning = choose_encoding(
+                self.metadata.values(), False, "AX metadata strings")
+
+    def _read_sections(self):
+        if len(self.data) < HEADER_SIZE or not self.data.startswith(SCRIPT_ID):
+            raise HspError("invalid AX header")
+        _, version, variables, declared = struct.unpack_from("<IIiI", self.data)
+        self.header_version = version
+        self.variable_count = variables
+        if declared != len(self.data):
+            raise HspError(f"AX declares {declared} bytes but contains {len(self.data)}")
+        code_start, = struct.unpack_from("<I", self.data, 16)
+        # Older headers can end before HPIDAT, or carry the runtime name just after it.
+        header_size = EXTENDED_HEADER_SIZE
+        if version < 0x350:
+            header_size = HEADER_SIZE if code_start == HEADER_SIZE else PLUGIN_HEADER_SIZE
+        if not header_size <= code_start <= declared:
+            raise HspError("AX code section starts outside the payload")
+
+        sections = {}
+        for name, field, width in AX_SECTIONS:
+            if field + 8 > header_size or (name == "EXOPT" and version < 0x360):
+                continue
+            offset, size = struct.unpack_from("<Ih" if name == "HPIDAT" else "<II", self.data, field)
+            if size < 0 or size % width:
+                raise HspError(f"AX {name} section has an incomplete record")
+            if offset + size > declared:
+                raise HspError(f"AX {name} section runs past the end of the script")
+            if size and offset < header_size:
+                raise HspError(f"AX {name} section overlaps the header")
+            sections[name] = (offset, offset + size)
+        occupied = sorted((start, end, name) for name, (start, end) in sections.items() if start != end)
+        previous_end = header_size
+        for start, end, name in occupied:
+            if start < previous_end:
+                raise HspError(f"AX {name} section overlaps another section")
+            previous_end = end
+        if "SR" in sections and sections["SR"][1] > code_start:
+            raise HspError("AX runtime options extend beyond the code start")
+        return sections
+
+    def section(self, name):
+        start, end = self.sections.get(name, (0, 0))
+        return memoryview(self.data)[start:end]
+
+    def _boot_options(self):
+        if "HPIDAT" not in self.sections:
+            return 0, 0
+        return struct.unpack_from("<II", self.data, BOOT_OPTION)
+
+    def _runtime_name(self, offset):
+        code_start, _ = self.sections["CS"]
+        start, end = self.sections.get("SR", (PLUGIN_HEADER_SIZE, code_start))
+        if not start <= offset < end <= code_start:
+            raise HspError("AX runtime name is outside the runtime options")
+        stop = self.data.find(b"\0", offset, end)
+        if stop <= offset:
+            raise HspError("AX runtime name is empty or unterminated")
+        return self.data[offset:stop].lower()
+
+    def _read_iids(self):
+        positions = sorted({name for flag, name, _, _ in self.libraries if flag == LIBDAT_COM})
+        previous_end = 0
+        for offset in positions:
+            if not 0 <= offset <= len(self.segment) - IID_SIZE:
+                raise HspError("a COM IID runs past the bounds of the data segment")
+            if offset < previous_end:
+                raise HspError("COM IIDs overlap in the data segment")
+            previous_end = offset + IID_SIZE
+        return positions
+
+    def _text_bytes(self, index, field, optional=False):
+        if index == -1 and optional:
+            return None
+        if not 0 <= index < len(self.segment):
+            raise HspError(f"{field} does not point to a string in DS")
+        end = self.segment.find(b"\0", index)
+        if end < 0:
+            raise HspError(f"{field} points to an unterminated string in DS")
+        iid = bisect_right(self.iids, end) - 1
+        if iid >= 0 and self.iids[iid] + IID_SIZE > index:
+            raise HspError(f"{field} overlaps a binary COM IID in DS")
+        return self.segment[index:end]
+
+    def text(self, index, field, optional=False):
+        value = self._text_bytes(index, field, optional)
+        return None if value is None else value.decode(self.metadata_encoding, "replace")
+
+    def _validate_records(self):
+        metadata = {}
+
+        def add_metadata(offset, field, optional=False):
+            value = self._text_bytes(offset, field, optional)
+            if value is not None:
+                metadata[offset] = value
+            return value
+
+        interfaces = set()
+        for index, (flag, name, _, clsid) in enumerate(self.libraries):
+            if flag == LIBDAT_DLL:
+                add_metadata(name, f"DLL library {index} name", optional=True)
+            elif flag == LIBDAT_COM:
+                interfaces.add(index)
+                class_name = add_metadata(clsid, f"COM class reference {index}", optional=True)
+                if class_name == b"":
+                    raise HspError(f"COM class reference {index} points to an empty string in DS")
+            elif flag not in (LIBDAT_NONE, LIBDAT_MODULE):
+                raise HspError(f"LIBDAT record {index} has invalid on-disk type {flag}")
+
+        declarations = set()
+        for index, record in enumerate(self.functions):
+            self._validate_parameters(index, record)
+            if record.subid == SUBID_COM:
+                if record.library not in interfaces:
+                    raise HspError("a COM function refers to an invalid interface")
+                if self._validate_com_function(index, record):
+                    if record.library in declarations:
+                        raise HspError(f"COM interface {record.library} has multiple declarations")
+                    declarations.add(record.library)
+            elif record.library >= 0 or record.subid in DLL_SUBIDS | DLL_BOUND_SUBIDS:
+                self._validate_dll_function(index, record)
+                add_metadata(record.name, f"DLL function {index} name", optional=True)
+            elif record.library in MODULE_FUNCTIONS:
+                add_metadata(record.name, f"module function {index} name")
+            else:
+                raise HspError(f"FINFO record {index} has invalid type or library index {record.library}")
+
+        if interfaces != declarations:
+            raise HspError(f"COM interface {min(interfaces - declarations)} has no declaration")
+        for index, (_, _, library, function, _) in enumerate(self.plugin_records):
+            add_metadata(library, f"HPIDAT record {index} library name")
+            add_metadata(function, f"HPIDAT record {index} function name")
+        return metadata
+
+    def _validate_parameters(self, index, record):
+        if min(record.param_start, record.param_count, record.stack_size) < 0:
+            raise HspError(f"FINFO record {index} has a negative parameter range or stack size")
+        if record.param_start + record.param_count > len(self.parameters):
+            raise HspError(f"FINFO record {index} has a parameter range outside MINFO")
+
+    def _validate_extra_options(self):
+        options = self.section("EXOPT")
+        if not options:
+            return
+        pos = 0
+        while pos < len(options):
+            tag, length = struct.unpack_from("<HH", options, pos)
+            pos += 4
+            if tag == 0:
+                if length or pos != len(options):
+                    raise HspError("AX EXOPT has an invalid terminator")
+                return
+
+            # The compiler counts DSINDEX entries but writes the VARFIX length in bytes.
+            if tag == EXOPT_DSINDEX and length:
+                end = pos + length * 4
+            elif tag == EXOPT_VARFIX and length == 8:
+                end = pos + length
+            else:
+                raise HspError(f"AX EXOPT has an unsupported tag or invalid length for tag {tag}")
+            if end > len(options):
+                raise HspError(f"AX EXOPT record {tag} is truncated")
+
+            if tag == EXOPT_DSINDEX:
+                for offset, in struct.iter_unpack("<i", options[pos:end]):
+                    self._text_bytes(offset, "EXOPT DSINDEX entry")
+            else:
+                variable, value_type = struct.unpack_from("<ii", options, pos)
+                if not 0 <= variable < self.variable_count or value_type not in VARFIX_TYPES:
+                    raise HspError("AX EXOPT VARFIX has an invalid variable index or type")
+            pos = end
+        raise HspError("AX EXOPT is missing its terminator")
+
+    def _validate_dll_function(self, index, record):
+        if record.subid not in DLL_SUBIDS:
+            raise HspError(f"DLL function {index} has invalid on-disk type {record.subid}")
+        if not 0 <= record.library < len(self.libraries) or self.libraries[record.library][0] != LIBDAT_DLL:
+            raise HspError(f"DLL function {index} refers to an invalid library")
+
+    def _validate_com_function(self, index, record):
+        if record.name != -1:
+            raise HspError(f"COM record {index} must omit its function name")
+        if record.target == -1 and record.param_count == 0 and record.stack_size == 0:
+            return True
+        if record.target < 0:
+            raise HspError(f"COM record {index} has an invalid vtable slot")
+        if record.param_count == 0 or record.stack_size < 4:
+            raise HspError(f"COM method {index} has no first COM object parameter")
+        param_type, _, offset = self.parameters[record.param_start]
+        if param_type != COM_OBJECT_PARAM or offset != 0:
+            raise HspError(f"COM method {index} has no first COM object parameter")
+        return False
+
+    def imports(self):
+        libraries = {index: (self.text(name, "DLL library name", optional=True), [])
+                     for index, (flag, name, _, _) in enumerate(self.libraries) if flag == LIBDAT_DLL}
+        for record in self.functions:
+            if record.subid in DLL_SUBIDS:
+                libraries[record.library][1].append(self.text(record.name, "DLL function name", optional=True))
+        return list(libraries.values())
+
+    def modules(self):
+        """Return the index, role and name of each FINFO record the script defines itself."""
+        roles = {MODULE_COMMAND: "command", MODULE_FUNCTION: "function", MODULE_STRUCT: "structure"}
+        return [(index, roles[record.library], self.text(record.name, "module function name"))
+                for index, record in enumerate(self.functions)
+                if record.subid != SUBID_COM and record.subid not in DLL_SUBIDS | DLL_BOUND_SUBIDS
+                and record.library in MODULE_FUNCTIONS]
+
+    def com_interfaces(self):
+        interfaces = {}
+        for index, (flag, _, _, _) in enumerate(self.libraries):
+            if flag == LIBDAT_COM:
+                interfaces[index] = (*self.com_interface(index), [])
+        for record in self.functions:
+            if record.subid == SUBID_COM and record.target >= 0:
+                interfaces[record.library][2].append(record.target)
+        return list(interfaces.values())
+
+    def com_interface(self, index):
+        _, iid, _, clsid = self.libraries[index]
+        guid = UUID(bytes_le=self.segment[iid:iid + IID_SIZE])
+        return guid, self.text(clsid, "COM class reference", optional=True)
+
+    def plugins(self):
+        return [(flag, self.text(library, "plug-in library"), self.text(function, "plug-in function"))
+                for flag, _, library, function, _ in self.plugin_records]
+
+
+class DataReferences:
+    """DS references recognized by token type, independent of the instruction grammar."""
+
+    def __init__(self, script, tokens):
+        self.script = script
+        self.strings = {}
+        self.doubles = {token.value for token in tokens if token.kind == DNUM
+                        and token.value + DOUBLE_SIZE <= len(script.segment)}
+        for token in tokens:
+            if token.kind == STRING and token.value not in self.strings:
+                try:
+                    text = script._text_bytes(token.value, "CS string")
+                except HspError:
+                    text = None
+                self.strings[token.value] = text
+
+    def literals(self):
+        return [value for _, value in sorted(self.strings.items()) if value is not None]
+
+    def candidates(self):
+        segment = bytearray(self.script.segment)
+        for offsets, size in ((self.script.iids, IID_SIZE), (self.doubles, DOUBLE_SIZE)):
+            for offset in offsets:
+                segment[offset:offset + size] = bytes(size)
+        for strings in (self.script.metadata, self.strings):
+            for offset, value in strings.items():
+                if value is not None:
+                    segment[offset:offset + len(value)] = bytes(len(value))
+        return [item for item in segment.split(b"\0") if len(item) >= 4]
+
+
+def bytecode_tokens(code):
+    """Read CS tokens in order, including the branch word consumed by cmdfunc_ifcmd."""
+    pos = 0
+    while pos < len(code):
+        start = pos
+        header, = struct.unpack_from("<H", code, pos)
+        kind = header & TYPE_MASK
+        operand = "<I" if header & WIDE else "<H"
+        pos += 2
+        width = struct.calcsize(operand)
+        if pos + width > len(code):
+            raise HspError(f"incomplete CS token operand at byte offset {start:#x}")
+        value, = struct.unpack_from(operand, code, pos)
+        pos += width
+        skip = None
+        if kind == CMPCMD:
+            if pos + 2 > len(code):
+                raise HspError(f"incomplete CS conditional displacement at byte offset {start:#x}")
+            skip, = struct.unpack_from("<H", code, pos)
+            pos += 2
+        yield Token(start, header, kind, value, skip)
+
+
+def top_level_operands(head, tokens):
+    """Keep outer operands and opening marks while checking nested call and array delimiters."""
+    top = []
+    depth = 0
+    for token in tokens:
+        if token.kind == MARK and token.value == ord("("):
+            if depth == 0:
+                top.append(token)
+            depth += 1
+        elif token.kind == MARK and token.value == ord(")"):
+            if depth == 0:
+                raise InstructionProblem(f"unmatched closing parenthesis at CS byte offset {token.offset:#x}")
+            depth -= 1
+        elif depth == 0:
+            top.append(token)
+    if depth:
+        raise InstructionProblem(f"incomplete CS instruction at byte offset {head.offset:#x} with an open parenthesis")
+    return top
+
+
+def argument_groups(tokens):
+    groups = []
+    for token in tokens:
+        if token.header & ARGUMENT:
+            groups.append([])
+        if not groups:
+            groups.append([])
+        groups[-1].append(token)
+    if tokens and tokens[0].header & ARGUMENT:
+        # EXFLG_2 before the first token encodes an omitted first argument.
+        groups.insert(0, [])
+    return groups
+
+
+def omitted(tokens):
+    return not tokens or tokens[0].kind == MARK and tokens[0].value == ord("?")
+
+
+def check_expression(head, operands, *, initial=False):
+    """Check the outer postfix stack of an expression whose grammar is known."""
+    if omitted(operands) or (initial and operands[0].header & ARGUMENT):
+        raise InstructionProblem(f"incomplete CS expression at instruction byte offset {head.offset:#x}")
+    depth = 0
+    structure_source = False
+    call_needs_open = False
+    for token in operands:
+        if call_needs_open and (token.kind != MARK or token.value != ord("(")):
+            raise InstructionProblem(f"incomplete CS function operand at byte offset {token.offset:#x}")
+        call_needs_open = False
+        if token.kind == MARK:
+            if token.value < len(CALCULATIONS):
+                if depth < 2:
+                    raise InstructionProblem("missing operand for a CS expression operator"
+                                             f" at byte offset {token.offset:#x}")
+                depth -= 1
+            elif token.value == ord("["):
+                # The compiler follows this mark with the variable selecting the structure's source.
+                structure_source = True
+            elif token.value != ord("("):
+                # Other marks have context-dependent meanings such as a default parameter.
+                return
+        elif structure_source:
+            if token.kind != VAR:
+                raise InstructionProblem(f"invalid CS structure source at byte offset {token.offset:#x}")
+            structure_source = False
+        else:
+            if token.kind >= len(TOKEN_TYPES) or token.kind == XLABEL:
+                return
+            depth += 1
+            call_needs_open = token.kind in (INTFUNC, MODCMD, DLLFUNC)
+    if depth != 1 or structure_source or call_needs_open:
+        raise InstructionProblem(f"incomplete CS expression at instruction byte offset {head.offset:#x}")
+
+
+def require_operands(head, arguments, positions):
+    for position in positions:
+        if position >= len(arguments) or omitted(arguments[position]):
+            raise InstructionProblem(f"incomplete CS instruction at byte offset {head.offset:#x} with missing operands "
+                                     f"(argument {position + 1})")
+
+
+def validate_assignment(head, tokens, operands):
+    if tokens and tokens[0].kind == MARK and tokens[0].value == ord("("):
+        depth = 1
+        for index, token in enumerate(tokens[1:], 1):
+            if token.kind == MARK:
+                depth += (token.value == ord("(")) - (token.value == ord(")"))
+            if depth == 0:
+                for argument in argument_groups(top_level_operands(head, tokens[1:index])):
+                    if not omitted(argument):
+                        check_expression(head, argument)
+                break
+    operator = next((index for index, token in enumerate(operands)
+                     if token.kind == MARK and token.value < len(CALCULATIONS)), None)
+    if operator is None:
+        raise InstructionProblem(f"incomplete CS assignment at byte offset {head.offset:#x} with no operator")
+    rhs = operands[operator + 1:]
+    if not rhs and operands[operator].value in (0, 1):
+        # With no RHS, the runtime uses these marks for increment and decrement.
+        return
+    for argument in argument_groups(rhs) or [[]]:
+        check_expression(head, argument)
+
+
+def mnemonic_columns():
+    table = {}
+    with Path(__file__).resolve().with_name("hsp-opcodes.tsv").open(encoding="utf-8") as source:
+        for line in source:
+            if line.startswith("#"):
+                continue
+            kind, opcode, *names = line.rstrip("\n").split("\t")
+            table[int(kind), int(opcode, 16)] = tuple(names)
+    return table
+
+
+def com_class_kind(name):
+    return "CLSID" if GUID_TEXT.fullmatch(name) else "ProgID"
+
+
+class Disassembly:
+    def __init__(self, script, version, encoding):
+        self.script = script
+        self.tokens = list(bytecode_tokens(script.section("CS")))
+        self.offsets = script.section("OT")
+        self.mnemonics = mnemonic_columns()
+        if version != "auto":
+            self.versions = (version,)
+        elif script.header_version == 0x350:
+            self.versions = ("3.51",)
+        elif script.header_version == 0x360:
+            self.versions = ("3.6", "3.7")
+        else:
+            raise HspError(f"unknown AX version {script.header_version:#x}. Select --hsp-version")
+        self.columns = [HSP_VERSIONS.index(item) for item in self.versions]
+        boundaries = [index for index, token in enumerate(self.tokens) if token.header & STATEMENT]
+        if not self.tokens:
+            raise HspError("AX has an empty CS segment")
+        if not boundaries or boundaries[0] != 0:
+            raise HspError("the CS segment does not start with an instruction")
+        self.starts = {self.tokens[index].offset for index in boundaries}
+        # Statement flags still delimit the following instructions, whatever one of them contains.
+        self.problems = {}
+        for start, end in zip(boundaries, [*boundaries[1:], len(self.tokens)]):
+            head = self.tokens[start]
+            try:
+                self.validate_instruction(head, self.tokens[start + 1:end], end < len(self.tokens))
+            except InstructionProblem as problem:
+                self.problems[head.offset] = str(problem)
+
+        self.references = DataReferences(script, self.tokens)
+        if encoding == "auto":
+            script.encoding, script.encoding_warning = choose_encoding(
+                self.references.literals(), script.utf8_hint, "typed DS strings")
+
+    def validate_instruction(self, head, tokens, has_successor):
+        kind, value = head.kind, head.value
+        if kind in OPERAND_ONLY:
+            raise InstructionProblem(f"operand token used as an instruction at CS byte offset {head.offset:#x}")
+        names = self.mnemonics.get((kind, value))
+        candidates = {names[index] for index in self.columns if names[index] != "-"} if names else set()
+        if (kind not in (VAR, STRUCT, MODCMD, DLLFUNC)
+                and not (kind == DLLCTRL and value >= COM_FINFO_OFFSET)
+                and not candidates):
+            return
+        operands = top_level_operands(head, tokens)
+        if kind in (VAR, STRUCT):
+            validate_assignment(head, tokens, operands)
+            return
+        if kind == CMPCMD and value == 0:
+            check_expression(head, operands, initial=True)
+            if not has_successor:
+                raise InstructionProblem(f"incomplete CS conditional at byte offset {head.offset:#x}"
+                                         " with no next instruction")
+            return
+        if kind == PROGCMD and value == 0x19:
+            mode = next((index for index, token in enumerate(operands)
+                         if token.kind == PROGCMD and token.value in (0, 1)), None)
+            if mode is None:
+                raise InstructionProblem("incomplete CS on instruction"
+                                         f" at byte offset {head.offset:#x} without goto or gosub")
+            check_expression(head, operands[:mode], initial=True)
+            return
+        if len(candidates) != 1:
+            return
+        name, = candidates
+        if name in ("goto", "gosub"):
+            # code_getlb reads either a direct label or a label-valued expression.
+            check_expression(head, operands, initial=True)
+            if len(operands) == 1 and operands[0].kind in (INUM, DNUM, STRING):
+                raise InstructionProblem(f"invalid CS jump operand at byte offset {operands[0].offset:#x}"
+                                         " with a non-label literal")
+        elif name in REQUIRED_OPERANDS:
+            if (name in JUMP_MODES and operands and operands[0].kind == PROGCMD
+                    and operands[0].value in (0, 1)):
+                operands = operands[1:]
+            if name in UNSEPARATED_FIRST_OPERAND and operands:
+                arguments = [[operands[0]], *argument_groups(operands[1:])]
+            else:
+                arguments = argument_groups(operands)
+            required = REQUIRED_OPERANDS[name]
+            require_operands(head, arguments, required)
+            for position in required:
+                check_expression(head, arguments[position])
+
+    def target(self, offset):
+        if offset not in self.starts:
+            return f"invalid CS target {offset:#x}"
+        return f"CS+0x{offset:08x}"
+
+    def label(self, index):
+        prefix = f"OT[{index}]"
+        if not 0 <= index < len(self.offsets) // 4:
+            return f"{prefix} (invalid label index)"
+        words, = struct.unpack_from("<i", self.offsets, index * 4)
+        return f"{prefix} -> {self.target(words * 2)}"
+
+    def builtin(self, kind, value):
+        names = self.mnemonics.get((kind, value), ("-",) * len(HSP_VERSIONS))
+        candidates = [names[index] for index in self.columns]
+        if all(name == "-" for name in candidates):
+            return f"unknown opcode {value:#x}"
+        if len(set(candidates)) == 1:
+            return candidates[0]
+        choices = (f"{version} {name if name != '-' else 'unknown'}"
+                   for version, name in zip(self.versions, candidates))
+        return f"ambiguous opcode {value:#x} ({' / '.join(choices)})"
+
+    def structure(self, value):
+        if value == THISMOD:
+            return "thismod"
+        prefix = f"MINFO[{value}]"
+        if value >= len(self.script.parameters):
+            return f"{prefix} (invalid parameter index)"
+        type_id, subid, offset = self.script.parameters[value]
+        if type_id == STRUCT_TAG:
+            functions = self.script.functions
+            if 0 <= subid < len(functions) and functions[subid].library == MODULE_STRUCT:
+                name = self.script.text(functions[subid].name, "structure name")
+                return f"{prefix} structure FINFO[{subid}] {name!r}"
+            return f"{prefix} (invalid structure index FINFO[{subid}])"
+        return f"{prefix} parameter type={type_id} subid={subid} offset={offset}"
+
+    def call(self, kind, index):
+        prefix = f"FINFO[{index}]"
+        script = self.script
+        if index >= len(script.functions):
+            return f"{prefix} (invalid function index)"
+        record = script.functions[index]
+        if kind == DLLFUNC and record.subid in DLL_SUBIDS:
+            _, name, _, _ = script.libraries[record.library]
+            library = script.text(name, "DLL library name", optional=True)
+            export = script.text(record.name, "DLL function name", optional=True)
+            library_text = repr(library) if library is not None else "<dynamic library>"
+            export_text = repr(export) if export is not None else "<dynamic export>"
+            return f"{prefix} DLL {library_text} export {export_text}"
+        if kind == MODCMD and record.library in (MODULE_COMMAND, MODULE_FUNCTION):
+            name = script.text(record.name, "module function name")
+            role = "command" if record.library == MODULE_COMMAND else "function"
+            return f"{prefix} module {role} {name!r} -> {self.label(record.target)}"
+        if kind == DLLCTRL and record.subid == SUBID_COM:
+            iid, name = script.com_interface(record.library)
+            role = "interface" if record.target == -1 else f"vtable slot {record.target}"
+            detail = f"COM {role} IID {{{str(iid).upper()}}}"
+            if name is not None:
+                detail += f" {com_class_kind(name)} {name!r}"
+            return f"{prefix} {detail}"
+        return f"{prefix} (invalid function kind for {TOKEN_TYPES[kind]})"
+
+    def operand(self, token, following):
+        kind, value = token.kind, token.value
+        if kind == MARK:
+            if value < len(CALCULATIONS):
+                return CALCULATIONS[value]
+            return MARKS.get(value, f"unknown mark {value:#x}")
+        if kind == VAR:
+            status = " (invalid variable index)" if value >= self.script.variable_count else ""
+            return f"var[{value}]{status}"
+        if kind == INUM:
+            signed = value - (1 << 32) if value & 0x80000000 else value
+            return str(signed)
+        if kind == STRING:
+            text = self.references.strings[value]
+            if text is None:
+                return f"DS+{value:#x} (invalid string reference)"
+            return f"DS+{value:#x} {text.decode(self.script.encoding, 'replace')!r}"
+        if kind == DNUM:
+            segment = self.script.segment
+            if value not in self.references.doubles:
+                return f"DS+{value:#x} (invalid double reference)"
+            number, = struct.unpack_from("<d", segment, value)
+            return f"DS+{value:#x} {number!r}"
+        if kind == STRUCT:
+            return self.structure(value)
+        if kind == LABEL:
+            return self.label(value)
+        if kind in (DLLFUNC, MODCMD):
+            return self.call(kind, value)
+        if kind == DLLCTRL and value >= COM_FINFO_OFFSET:
+            return self.call(kind, value - COM_FINFO_OFFSET)
+
+        name = self.builtin(kind, value)
+        if token.skip is not None:
+            next_offset = token.offset + (8 if token.header & WIDE else 6)
+            return f"{name} skip {token.skip} words -> {self.target(next_offset + token.skip * 2)}"
+        if (kind == PROGCMD and value in (0, 1) and token.header & STATEMENT
+                and following is not None and following.kind != LABEL and not following.header & STATEMENT):
+            return f"{name} (dynamic target)"
+        return name
+
+    def lines(self):
+        versions = " and ".join(self.versions)
+        yield f"HSP AX 0x{self.script.header_version:04x} using {versions} mnemonics"
+        yield "CS byte offset  Header Value     Type       Flags and operand"
+        for index, token in enumerate(self.tokens):
+            following = self.tokens[index + 1] if index + 1 < len(self.tokens) else None
+            kind = TOKEN_TYPES[token.kind] if token.kind < len(TOKEN_TYPES) else f"TYPE_{token.kind:03x}"
+            flags = "|".join(label for bit, label in TOKEN_FLAGS if token.header & bit) or "-"
+            width = 8 if token.header & WIDE else 4
+            raw_value = f"{token.value:0{width}x}"
+            detail = self.operand(token, following)
+            if token.offset in self.problems:
+                detail += f" [problem: {self.problems[token.offset]}]"
+            yield f"{token.offset:08x}        {token.header:04x}   {raw_value:8}  {kind:9}  {flags:20}  {detail}"
+
+def script_entry(entries):
+    for entry in entries:
+        # dpmchk looks for the exact stored name after lowercasing the requested path.
+        if entry.name == "start.ax":
+            return entry
+    raise HspError("the archive holds no compiled script named start.ax")
+
+
+def command_list(data, args):
+    for entry in read_archive(data, args.archive):
+        print(f"{entry.size}\t{escape(entry.name)}" + ("\tencrypted" if entry.encrypted else ""))
+
+
+def decode_ax_input(data, chosen=None):
+    if not data.startswith(SCRIPT_ID):
+        entry = script_entry(read_archive(data, chosen))
+        return decode_script(data[entry.offset:entry.offset + entry.size], entry.cipher)
+    return decode_script(data)
+
+
+def warn_encoding(script, candidate_warning=None):
+    for warning in (script.encoding_warning, candidate_warning):
+        if warning:
+            print(f"hsp-unpack warning. {warning}. Use --encoding to override", file=sys.stderr)
+    if script.metadata_encoding_warning:
+        print(f"hsp-unpack warning. {script.metadata_encoding_warning}. Use --metadata-encoding to override",
+              file=sys.stderr)
+
+
+def command_script(data, args):
+    plain = decode_ax_input(data, args.archive)
+    script = Script(plain, args.encoding, args.metadata_encoding)
+    imports = script.imports()
+    plugins = script.plugins()
+    interfaces = script.com_interfaces()
+    modules = script.modules()
+    tokens = list(bytecode_tokens(script.section("CS")))
+    references = DataReferences(script, tokens)
+    literals = references.literals()
+    candidates = references.candidates()
+    candidate_encoding, candidate_warning = args.encoding, None
+    if args.encoding == "auto":
+        script.encoding, script.encoding_warning = choose_encoding(literals, script.utf8_hint, "typed DS strings")
+        candidate_encoding, candidate_warning = choose_encoding(candidates, script.utf8_hint)
+    if args.dump:
+        with open(args.dump, "wb") as output:
+            output.write(plain)
+    warn_encoding(script, candidate_warning)
+    print("[Imports]")
+    for library, functions in imports:
+        names = [escape(name) if name is not None else "<dynamic export>" for name in functions]
+        print("\t".join([escape(library) if library is not None else "<dynamic library>", *names]))
+    for flag, library, function in plugins:
+        loaded = "loaded at start" if flag == PLUGIN_LOADED else f"flag {flag}"
+        print(f"{escape(library)}\t#regcmd {escape(function)} ({loaded})")
+    if interfaces:
+        print()
+        print("[COM]")
+        for iid, class_name, slots in interfaces:
+            parts = [f"IID {{{str(iid).upper()}}}"]
+            if class_name:
+                kind = com_class_kind(class_name)
+                parts.append(f"{kind} {escape(class_name)}")
+            parts.extend(f"vtable slot {slot}" for slot in slots)
+            print("\t".join(parts))
+    if modules:
+        print()
+        print("[Modules]")
+        for index, role, name in modules:
+            print(f"FINFO[{index}]\t{role}\t{escape(name)}")
+    if literals:
+        print()
+        print("[String literals]")
+        for value in literals:
+            print(escape(value.decode(script.encoding, "replace")))
+    print()
+    print("[Text candidates from DS]")
+    for candidate in candidates:
+        print(escape(candidate.decode(candidate_encoding, "replace")))
+
+
+def command_disasm(data, args):
+    script = Script(decode_ax_input(data, args.archive), args.encoding, args.metadata_encoding)
+    disassembly = Disassembly(script, args.hsp_version, args.encoding)
+    warn_encoding(script)
+    if disassembly.problems:
+        count = len(disassembly.problems)
+        subject = "1 instruction has" if count == 1 else f"{count} instructions have"
+        print(f"hsp-unpack warning. {subject} operand problems, marked with [problem: ...] in the listing",
+              file=sys.stderr)
+    for line in disassembly.lines():
+        print(line)
+
+
+def safe_name(name):
+    """Map a name from the archive to one that stays in the output and isn't a Windows device."""
+    base = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).strip(" .")
+    if base.split(".")[0].rstrip(" ").upper() in WINDOWS_DEVICES:
+        base = "_" + base
+    return base or "unnamed"
+
+
+def unique_name(name, taken):
+    """Keep entries that map to one name under numbered names, ignoring case as Windows does."""
+    candidate = name
+    number = 1
+    while candidate.lower() in taken:
+        number += 1
+        candidate = f"{name}~{number}"
+    taken.add(candidate.lower())
+    return candidate
+
+
+def command_extract(data, args):
+    entries = read_archive(data, args.archive)
+    os.makedirs(args.dir, exist_ok=True)
+    taken = set()
+    encrypted = []
+    for entry in entries:
+        blob = data[entry.offset:entry.offset + entry.size]
+        name = safe_name(entry.name)
+        if entry.name.lower().endswith(".ax"):
+            # The script's key comes back from its header, encrypted or not.
+            blob = decode_script(blob, entry.cipher)
+        elif entry.encrypted:
+            # The bytes aren't the file, so its name mustn't make them look like it.
+            name += ENCRYPTED_SUFFIX
+        written = unique_name(name, taken)
+        if entry.encrypted and not entry.name.lower().endswith(".ax"):
+            encrypted.append((entry.name, written))
+        with open(os.path.join(args.dir, written), "wb") as output:
+            output.write(blob)
+    print(f"{len(entries)} files written to {escape(args.dir)}")
+    for name, written in encrypted:
+        print(f"{escape(name)} is encrypted with #epack and was written as stored, as {escape(written)}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Read HSP executables without running them.")
+    commands = parser.add_subparsers(dest="command", required=True)
+    command = commands.add_parser("list", help="files of the DPMX archive")
+    command.add_argument("file")
+    command.set_defaults(handler=command_list)
+    command = commands.add_parser("script", help="imports, COM interfaces, modules and DS text from an AX")
+    command.add_argument("file")
+    command.add_argument("--dump", help="also write the decoded script to this file")
+    command.set_defaults(handler=command_script)
+    disasm = commands.add_parser("disasm", help="list HSP bytecode tokens, operands and static targets")
+    disasm.add_argument("file")
+    disasm.add_argument("--hsp-version", choices=("auto", *HSP_VERSIONS), default="auto",
+                        help="mnemonic table (auto leaves 3.6 and 3.7 opcode conflicts explicit)")
+    disasm.set_defaults(handler=command_disasm)
+    for parser_with_encoding in (command, disasm):
+        parser_with_encoding.add_argument("--encoding", choices=("auto", "cp932", "utf-8"), default="auto",
+                                          help="AX literal or DS scan encoding")
+        parser_with_encoding.add_argument("--metadata-encoding", choices=("auto", "cp932", "utf-8"), default="auto",
+                                          help="AX metadata encoding (independent of the runtime text encoding)")
+    command = commands.add_parser("extract", help="write the files, with start.ax decoded")
+    command.add_argument("file")
+    command.add_argument("dir")
+    command.set_defaults(handler=command_extract)
+    for command in commands.choices.values():
+        command.add_argument("--archive", type=lambda text: int(text, 0), metavar="OFFSET",
+                             help="read the archive at this offset, for a file that has more than one")
+    args = parser.parse_args()
+    try:
+        with open(args.file, "rb") as source:
+            data = source.read()
+        args.handler(data, args)
+    except (HspError, OSError, struct.error) as error:
+        if reader_stopped(error):
+            raise
+        print(f"hsp-unpack: {error}", file=sys.stderr)
+        return 2
+    return 0
+
+
+def reader_stopped(error):
+    """Whether the reader of the output, such as head, stopped early. Windows can report it as EINVAL, without the
+    file name that a failed open has."""
+    return isinstance(error, BrokenPipeError) or (
+        sys.platform == "win32" and isinstance(error, OSError) and error.errno == 22 and error.filename is None)
+
+
+if __name__ == "__main__":
+    # The output is UTF-8 on every system, since a pipe on Windows would take the ANSI code page. The encoding and
+    # the error handler that PYTHONIOENCODING asks for are kept. A character that the encoding lacks prints as its
+    # escape unless a handler was asked for, and always in stderr, as in Python, so that no message is lost.
+    encoding, _, handler = os.environ.get("PYTHONIOENCODING", "").partition(":")
+    for name, errors in (("stdout", handler), ("stderr", "")):
+        if getattr(sys, name) is None:  # the caller closed it
+            setattr(sys, name, open(os.devnull, "w"))
+        getattr(sys, name).reconfigure(encoding=encoding or "utf-8", errors=errors or "backslashreplace")
+    try:
+        try:
+            status = main()
+        except SystemExit as stop:
+            status = stop.code
+        print(end="", flush=True)
+    except OSError as error:
+        if not reader_stopped(error):
+            raise
+        status = 141  # what a shell reports for a program that SIGPIPE ends
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                stream.flush()
+            except OSError:
+                os.dup2(os.open(os.devnull, os.O_WRONLY), stream.fileno())
+    sys.exit(status)

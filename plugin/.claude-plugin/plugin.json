@@ -1,0 +1,10 @@
+{
+    "name": "reverse-engineering-skills",
+    "description": "Skills and helper scripts for reverse engineering: Java, .NET, Delphi and Go binaries, Unreal Engine games, binary diffing and patching, installer triage, Wine debugging and native memory tracing.",
+    "author": {
+        "name": "Eduardo Hillesheim"
+    },
+    "repository": "https://github.com/eduardoghi/reverse-engineering-skills",
+    "license": "MIT",
+    "version": "0.2.0"
+}

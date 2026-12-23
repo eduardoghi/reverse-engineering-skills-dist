@@ -1,0 +1,485 @@
+# reverse-engineering-skills
+
+[![CI](https://github.com/eduardoghi/reverse-engineering-skills/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/eduardoghi/reverse-engineering-skills/actions/workflows/ci.yml)
+[![XERJ Corpus Hub contributor](https://hub.xerj.org/contributors/eduardoghi/badge.svg)](https://hub.xerj.org/contributors/eduardoghi)
+[![Listed in Awesome Delphi AI](https://img.shields.io/badge/Awesome%20Delphi%20AI-listed-fc60a8?logo=awesomelists&logoColor=white)](https://github.com/cihadkocasahan/Awesome-Delphi-AI#agent-skills-prompts--devex)
+
+Reverse engineering skills for Codex and Claude Code, with tools for inspecting binaries, installers,
+and game files. New skills get added as they're needed.
+
+## Skills
+
+- `skills/java-decompile`: decompile JAR and class files with Vineflower, CFR as a second opinion and
+  `javap` bytecode to settle disagreements.
+- `skills/delphi-bpl`: reverse engineer 32-bit Delphi packages and binaries, from exported names and
+  string literals to decompiled functions with rz-ghidra or Ghidra and ReVa.
+- `skills/binary-diff`: compare two builds of a native binary with ghidriff and read which functions
+  were added, removed or changed.
+- `skills/binary-patch`: patch the machine code of a 32-bit PE file in place, add new code through
+  trampolines in unused space, test it with unicorn and describe the patch as byte patterns.
+- `skills/wine-debugging`: find why a Windows program is slow or dies under Wine on Linux, measure what
+  a network share and the font engine cost, and capture a silent crash.
+- `skills/unreal-engine`: go from what a player sees in an Unreal Engine 4 game to the map or blueprint
+  behind it, export it with CUE4Parse and read its bytecode with `kismet-trace`.
+- `skills/native-memory-tracing` finds what keeps growing in a native program on Linux without its source,
+  including GPU memory per DRM client, stacks of each allocation and isolation by layers.
+- `skills/dotnet-decompile`: decompile .NET assemblies to C# and XAML with ilspycmd, list the native
+  functions they call and read the configuration and Entity Framework model of the program.
+- `skills/installer-triage`: decide whether a Windows installer or the programs inside it look malicious
+  without running anything, from what the installer declares to tampering in each binary.
+
+- `skills/golang-reverse`: read what a Go executable is built from and name its functions, with or
+  without symbols, from the metadata every Go build keeps, using `go-inspect` and Ghidra.
+
+## Scripts
+
+- `bin/gem-log.c` is an `LD_PRELOAD` library for the `native-memory-tracing` skill that records the size and
+  stack of each i915 buffer a program creates.
+- `bin/java-decompile`: wrapper around Vineflower used by the `java-decompile` skill. It refuses a JAR or ZIP
+  with entry names that Vineflower could write outside of the output folder. Run it with `--help` for the
+  options.
+- `bin/bpl-xref`: cross-references for 32-bit PE files, used by the `delphi-bpl` skill. Finds the code
+  that uses a string literal or a resourcestring (`str`), the calls and pointers to an address
+  (`calls`), prints rizin flags that name import thunks and string literals in the disassembly
+  (`flags`), lists every literal and resourcestring in a form `diff` can compare between builds
+  (`strings`), reads the form resources to map each event to its method or prints them as JSON for
+  scripts (`dfm`), lists the published methods and fields of each class from its VMT, which also
+  works on EXEs without exports (`vmt`). It lists possible targets of virtual and interface calls by
+  tracing object types through assignments, callers, and function results (`vcall`), reads enumeration
+  names from RTTI (`enum`), maps case values to jump targets, including two-level tables (`case`), and
+  generates normalized function hashes for comparison between builds (`fingerprint`).
+- `bin/pe-stacks`: call stacks of 32-bit Windows code from a `perf` recording of a Wine process, used by
+  the `wine-debugging` skill. Under wow64 `perf` can't unwind those frames, so it scans the raw user
+  stack that `--call-graph=dwarf` copies for return addresses into the PE images and names them from
+  the export tables.
+- `ghidra_scripts/ApplyNames.java`: Ghidra script that names functions from `bpl-xref vmt --names`,
+  creating the ones Ghidra missed, used by the `binary-diff` skill before diffing Delphi executables.
+- `bin/kismet-trace`: reads Unreal Engine blueprint bytecode from a CUE4Parse JSON export. Prints the
+  functions as pseudocode with the start of each event marked (`list`), lists the events (`events`)
+  and follows one event through the jumps of the ubergraph, branch by branch (`follow`).
+- `bin/ue-locres`: prints the strings of an Unreal Engine `.locres` file, any format version, and
+  filters them by key or text.
+- `bin/ue-save`: reads Unreal Engine save files (GVAS), also inside Unreal's compressed chunk format
+  with zlib or Oodle, and lists the header and the properties with their values (`props`) or writes
+  the plain GVAS (`unpack`).
+- `bin/inno-unpack` reads Inno Setup 5.5.7 Unicode installers and formats from 6.0 to 7.1 without running them.
+  Prints the format and how the data is stored (`info`), the files with size and hash (`list`), what the
+  installer does besides copying files (`actions`), the names and strings in the compiled `[Code]`
+  script (`code`) and its disassembly with every external function it can reach (`disasm`), writes the
+  setup engine with the call filter undone (`engine`), and extracts the embedded files and verifies their
+  hashes when supported (`extract`). `--password` decrypts formats from 6.4 on, including `Encryption=full`.
+  A modified build is reported as such, and the fork of 6.4.2 that uses XXH32 is read in full. Use innoextract
+  for other formats older than 6.0 and for ARC4 encryption before 6.4.
+- `bin/nsis-script` prints what an NSIS 3 Unicode installer does without running it, such as the files it
+  extracts, what it runs and the registry keys it writes. 7-Zip extracts the files but doesn't show this.
+- `bin/hsp-unpack` reads standalone AX files from the official Windows HSP releases through 3.7 and DPMX
+  archives through HSP 3.6 without running them. It lists archive entries (`list`), shows DLL imports,
+  COM interfaces and vtable slots, plug-ins, module names and DS text candidates (`script`),
+  disassembles the bytecode (`disasm`), and writes archive files (`extract`). It reads the archive that an
+  official runtime would open and exits with status 2 when that isn't certain. `--archive` reads the one at
+  a given offset.
+
+- `bin/go-inspect` reads the Go metadata of ELF, PE and Mach-O executables from Go 1.2 to the newest
+  release, with or without symbols, without running them. It prints the compiler version, module,
+  dependencies and build settings (`info`), every function of the Go function table with its
+  addresses, bounds, package, file and line (`funcs`, also as JSON), and names for
+  `ghidra_scripts/ApplyNames.java` at the addresses Ghidra uses (`names`), which it refuses to write
+  when they rest on an inferred text start unless told to. Reads, records, scans and output are
+  metered against budgets proportional to the size of the file, including what the standard library
+  parsers read, as the `golang-reverse` skill details. It is written in Go, so build
+  it once as described under Setup. `bin/go-inspect` runs that executable and never builds or
+  downloads anything.
+
+The Python scripts other than `bpl-xref` write UTF-8 on every system, unless `PYTHONIOENCODING` asks for
+another encoding, and exit with status 141 when the reader of the output, such as `head`, stops early.
+
+## Setup
+
+### Codex
+
+Add the GitHub marketplace and install the plugin from a terminal:
+
+```sh
+codex plugin marketplace add eduardoghi/reverse-engineering-skills
+codex plugin add reverse-engineering-skills@reverse-engineering-skills --json
+```
+
+To install from an existing clone, run `codex plugin marketplace add .` from the repository root
+in place of the first command.
+
+For skills that invoke the helper scripts by name, add the plugin's `bin/` directory to `PATH`.
+Replace the example path with the `installedPath` from the install command, or with the path to
+your clone. Set `PATH` before starting Codex from that terminal:
+
+```sh
+export PATH="/path/to/reverse-engineering-skills/bin:$PATH"
+codex
+```
+
+On Windows, the helpers use the `.cmd` wrappers in the same directory. In PowerShell:
+
+```powershell
+$env:Path = "C:\path\to\reverse-engineering-skills\bin;$env:Path"
+codex
+```
+
+In a new Codex session, type `$` to select a skill such as `reverse-engineering-skills:java-decompile`.
+
+### go-inspect
+
+`go-inspect` is a compiled program. Its source is in `src/go-inspect`, a Go module that uses only the
+standard library and pins its toolchain in `go.mod`. Build it once after installing or updating the
+plugin, with Go 1.21 or later on `PATH`:
+
+```sh
+python3 src/go-inspect/build.py
+```
+
+The `go` command fetches the pinned toolchain when the installed one is another release and checks it
+against the Go checksum database. With `GOTOOLCHAIN=local` set it never downloads, and the build then
+needs exactly the pinned release. Settings from outside the script don't reach the build, neither
+the `GO` variables of the environment nor the user's `go env -w` file, and the script checks the
+values that decide the output before building. The executable goes to `bin/native/<os>-<arch>/`, where
+`bin/go-inspect` finds it. The build is reproducible (no cgo, `-trimpath`, no VCS stamp or build ID),
+so the same source and toolchain give the same bytes, and `bin/native/SHA256SUMS` lists their hashes.
+`--all` builds Linux, Windows and macOS executables for amd64 and arm64 from any of them.
+
+### Claude Code
+
+Install it as a plugin, inside Claude Code 2.1.275 or later:
+
+```text
+/plugin install reverse-engineering-skills --marketplace eduardoghi/reverse-engineering-skills
+```
+
+On older versions, add the marketplace first:
+
+```text
+/plugin marketplace add eduardoghi/reverse-engineering-skills
+/plugin install reverse-engineering-skills@reverse-engineering-skills
+```
+
+The skills show up as `reverse-engineering-skills:java-decompile` and so on, and the scripts in `bin/` are on `PATH`
+inside Claude Code. To use the scripts outside it, or to work on a clone, link them instead.
+
+Claude Code loads personal skills from `~/.claude/skills`. Link each skill there and put the scripts on
+`PATH`. The links can be re-run safely:
+
+```sh
+mkdir -p ~/.claude/skills ~/.local/bin
+ln -sfn "$PWD/skills/java-decompile" ~/.claude/skills/java-decompile
+ln -sfn "$PWD/bin/java-decompile" ~/.local/bin/java-decompile
+ln -sfn "$PWD/skills/delphi-bpl" ~/.claude/skills/delphi-bpl
+ln -sfn "$PWD/bin/bpl-xref" ~/.local/bin/bpl-xref
+ln -sfn "$PWD/bin/kismet-trace" ~/.local/bin/kismet-trace
+ln -sfn "$PWD/bin/ue-locres" ~/.local/bin/ue-locres
+ln -sfn "$PWD/bin/ue-save" ~/.local/bin/ue-save
+ln -sfn "$PWD/skills/binary-diff" ~/.claude/skills/binary-diff
+ln -sfn "$PWD/skills/binary-patch" ~/.claude/skills/binary-patch
+ln -sfn "$PWD/skills/wine-debugging" ~/.claude/skills/wine-debugging
+ln -sfn "$PWD/bin/pe-stacks" ~/.local/bin/pe-stacks
+ln -sfn "$PWD/skills/unreal-engine" ~/.claude/skills/unreal-engine
+ln -sfn "$PWD/skills/dotnet-decompile" ~/.claude/skills/dotnet-decompile
+ln -sfn "$PWD/skills/native-memory-tracing" ~/.claude/skills/native-memory-tracing
+ln -sfn "$PWD/bin/inno-unpack" ~/.local/bin/inno-unpack
+ln -sfn "$PWD/bin/nsis-script" ~/.local/bin/nsis-script
+ln -sfn "$PWD/bin/hsp-unpack" ~/.local/bin/hsp-unpack
+ln -sfn "$PWD/skills/installer-triage" ~/.claude/skills/installer-triage
+ln -sfn "$PWD/skills/golang-reverse" ~/.claude/skills/golang-reverse
+ln -sfn "$PWD/bin/go-inspect" ~/.local/bin/go-inspect
+python3 src/go-inspect/build.py
+java-decompile --check
+bpl-xref --help > /dev/null && echo 'bpl-xref ok'   # fails if pefile is missing
+```
+
+#### Windows
+
+Windows runs a script by its extension and ignores the `#!` line, so each script in `bin/` has a `.cmd` next to
+it that runs it with `python` (or `bash`, for `java-decompile`). The scripts run by name once `bin\` is on
+`PATH`, which the plugin already does. They need `python` on `PATH` for Python 3, and `java-decompile` needs Git
+Bash. Paths with spaces work when a wrapper runs by name or from a program. Through `cmd /c`, put the
+whole command in a second pair of quotes, as in `cmd /s /c ""C:\some dir\bin\go-inspect.cmd" info "C:\a b\app.exe""`,
+because `cmd /c` drops the first and the last quote of the line otherwise. On a clone, run this in PowerShell from the repository folder (it can be re-run safely). Junctions are
+used because symbolic links need administrator rights or Developer Mode:
+
+```powershell
+New-Item -ItemType Directory -Force "$HOME\.claude\skills" | Out-Null
+foreach ($s in 'java-decompile', 'delphi-bpl', 'binary-diff', 'binary-patch', 'unreal-engine', 'dotnet-decompile', 'installer-triage', 'golang-reverse') {
+    if (-not (Test-Path "$HOME\.claude\skills\$s")) { New-Item -ItemType Junction -Path "$HOME\.claude\skills\$s" -Target "$PWD\skills\$s" | Out-Null }
+}
+$userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+if (($userPath -split ';') -notcontains "$PWD\bin") { [Environment]::SetEnvironmentVariable('Path', "$userPath;$PWD\bin", 'User') }
+```
+
+Open a new terminal for the `PATH` change to take effect.
+
+### Skills that need Linux
+
+`wine-debugging` and `native-memory-tracing` only work on a Linux host, since they rely on Wine, `perf`,
+`strace`, `LD_PRELOAD` and `/proc`. That is why the Claude Code junction setup on Windows leaves them
+out, and why `bin/pe-stacks` and `bin/gem-log.c` have no `.cmd`. Their `SKILL.md` declares this in the
+frontmatter:
+
+```yaml
+metadata:
+  os: [linux]
+```
+
+The values are `linux`, `macos` and `windows`, and a skill without `os` runs on all of them. Claude Code ignores
+the field, so the plugin still lists these skills on Windows. It is there for scripts that link the skills one
+by one, which can skip a skill whose list leaves out the current system.
+
+Requirements for `java-decompile`:
+
+- Java 17+ with the JDK tools (`javap`, `jar`). `java-decompile` reads the entry names of a JAR with `jar`
+- Vineflower (AUR package `vineflower` on Arch)
+- CFR (`pacman -S cfr`)
+- `unzip`, for commands in the skill. `java-decompile` doesn't use it
+
+Requirements for `delphi-bpl`:
+
+- Python 3 with `pefile` (`pacman -S python-pefile`), and `capstone` for `vcall`, `case` and `fingerprint`
+  (`pacman -S python-capstone`). `str` and `calls` run without it but check less, since the function of a
+  reference is then the nearest prologue, and a conditional jump stays unchecked
+- rizin with the rz-ghidra plugin (`pacman -S rizin rz-ghidra`)
+- Optional, for long sessions: Ghidra 12.1.3 or newer and the ReVa extension
+
+Requirements for `unreal-engine`:
+
+- The .NET 10 SDK to build CUE4Parse and the small exporter the skill shows
+- `kismet-trace`, below, and `ue-locres` and `ue-save`, which need only Python 3. `ue-save` needs the
+  Oodle library the exporter downloads for Oodle-compressed saves
+
+Requirements for `dotnet-decompile`:
+
+- The .NET SDK and `ilspycmd` (`dotnet tool install -g ilspycmd`), tried with version 11.1 on .NET 10
+- The .NET Framework reference assemblies from NuGet, for .NET Framework programs (see the skill)
+- `jq` to list the native calls, and Python 3 with `pefile` to sort an install folder
+
+Requirements for `kismet-trace`:
+
+- Python 3, standard library only
+- A JSON export from [CUE4Parse](https://github.com/FabianFG/CUE4Parse) made with `ReadScriptData`
+  set on the provider, so the functions carry their bytecode
+
+Requirements for `inno-unpack`:
+
+- Python 3, standard library only
+- Optional, `pycryptodome` to decrypt large installers, since plain Python manages about half a megabyte
+  per second
+- Optional, `xxhash` to verify the files of a modified build, which are otherwise written but reported
+  as not verified
+
+Requirements for `nsis-script` and `hsp-unpack`:
+
+- Python 3, standard library only
+
+Requirements for `installer-triage`:
+
+- `inno-unpack`, `nsis-script` and `hsp-unpack`, above
+- Python 3 with `pefile`, and `capstone` to read machine code when a finding calls for it
+- `objdump`, from `binutils`, and `7z`, from 7-Zip, to compare the program of an NSIS installer with the official one
+
+Requirements for `go-inspect` and `golang-reverse`:
+
+- Go 1.21 or later to build `go-inspect` once (see above), and Python 3 for `bin/go-inspect`
+- Ghidra 12.2 or newer to read the code, with `ghidra_scripts/ApplyNames.java`
+
+Requirements for `binary-diff`:
+
+- Ghidra 12.1.3 or newer, with the PyGhidra wheel it ships
+- `uv` to install the ghidriff fork into its own venv (see the skill) and `jq` to read its JSON
+
+Requirements for `binary-patch`:
+
+- Python 3 with `pefile`
+- `keystone` to assemble the new code and `unicorn` to run it before patching
+  (`pacman -S python-keystone python-unicorn` on Arch, or `pip install keystone-engine unicorn` in a venv)
+
+Requirements for `native-memory-tracing`:
+
+- `strace` and `perf`, `gcc` and the kernel DRM headers for the allocation shim
+- `binutils` for `readelf` and `addr2line`
+
+Requirements for `wine-debugging`:
+
+- `strace` and `perf` (`pacman -S strace perf`)
+- `mingw-w64-gcc`, only for the text width measurement
+
+## Examples
+
+```sh
+java-decompile app.jar                          # -> /tmp/app-src.XXXXXX
+java-decompile app.jar /tmp/app-src
+java-decompile --clean app.jar /tmp/app-src     # replace an earlier java-decompile run
+java-decompile --only=com/vendor/product app.jar /tmp/product-src
+java-decompile --check
+
+bpl-xref str app.bpl 'CustomerName' 'Invalid order'
+bpl-xref calls app.bpl 0x0045a1c0
+bpl-xref flags app.bpl 0x0045a1c0 0x0045b000 > flags.rz
+bpl-xref dfm app.bpl TFORDEREDIT
+bpl-xref dfm --events app.bpl
+bpl-xref dfm --all --no-geometry app.bpl > app.dfm
+bpl-xref strings app.bpl > app.txt
+
+kismet-trace events Level.umap.json
+kismet-trace list Level.umap.json --hide DoOnce
+kismet-trace follow Level.umap.json OnDoorOpened
+
+ue-locres Game.locres "old door"
+ue-save props slot1.sav --oodle /path/to/oodle-data-shared.dll --depth 1
+bpl-xref vmt app.exe TFORDEREDIT
+bpl-xref vcall app.bpl 0x0045b2c4 --with vcl70.bpl
+
+inno-unpack info setup.exe
+inno-unpack actions setup.exe
+inno-unpack code setup.exe --dump script.bin
+inno-unpack disasm setup.exe --proc CurPageChanged
+inno-unpack engine setup.exe engine.bin
+inno-unpack extract setup.exe /tmp/setup-files --only '*.exe'
+inno-unpack extract setup.exe /tmp/setup-files --password secret
+
+nsis-script setup.exe --strings
+
+hsp-unpack list keygen.exe
+hsp-unpack script keygen.exe --dump start.ax
+hsp-unpack script start.ax
+hsp-unpack script start.ax --encoding utf-8
+hsp-unpack disasm keygen.exe --hsp-version 3.6
+hsp-unpack disasm start.ax --hsp-version 3.7
+hsp-unpack disasm start.ax --encoding utf-8 --metadata-encoding cp932
+hsp-unpack extract keygen.exe /tmp/keygen-files
+
+go-inspect info app.exe
+go-inspect funcs --json app.exe > funcs.json
+go-inspect names --base ghidra app.exe > app.names
+```
+
+For both commands, `--encoding auto` checks the bytecode's typed string references against
+CP932 and UTF-8. `script` also checks any remaining DS text candidates separately.
+If only one encoding fits, it uses that encoding and warns if this contradicts a UTF-8 hint.
+If both fit non-ASCII bytes, it warns about the ambiguity and prefers UTF-8 when the AX boot
+flag or the standard `hsp3utf` runtime suggests it. Otherwise it prefers CP932. Pure ASCII
+produces the same text with either encoding. If neither encoding fits all candidates, the report
+warns and uses the same preference with replacement characters. Either header hint can be missing
+or can disagree with how the compiler wrote the strings. Force the display encoding with
+`--encoding cp932` or `--encoding utf-8`. `--dump` writes the decoded AX bytes after validation,
+independent of the display encoding.
+
+`[String literals]` lists strings referenced by bytecode tokens. Imports, plug-ins and COM
+metadata are reported in their own fields. `[Modules]` lists each structure, command and function
+that the script defines with `#module`, `#deffunc`, `#defcfunc` and their variants, by FINFO index as
+`disasm` shows them. `[Text candidates from DS]` lists NUL-separated byte
+sequences of at least four bytes from the remaining data. The scan excludes known literal and
+metadata ranges, referenced doubles and binary COM IIDs. The remaining bytes can still include
+binary or debug data, so candidates can influence the heuristic encoding of that section.
+`script` reads token types without requiring the disassembler to recognize the instructions.
+A truncated token stops the report before `--dump` writes the destination.
+
+The COM report labels a valid braced GUID as a CLSID and reports other class strings as ProgID
+candidates, following the runtime's lookup order. The report does not resolve the Windows registry.
+
+`script` and `disasm` accept standalone AX and select the stored `start.ax` entry of a DPMX archive,
+including when another AX precedes it. This matches the runtime lookup of the lowercase name.
+`disasm` lists one token per row with the raw header and value in hex, the type, flags and
+interpreted operand. Addresses are byte offsets from the start of CS. Conditional instructions
+show their encoded skip in 16-bit words
+and the resulting CS address. Label operands resolve through OT. Module calls, DLL exports and COM
+references resolve through the AX tables. COM methods are identified by their interface and slot.
+Loop back edges that depend on the active runtime loop and jumps through variables have no direct
+static target in the listing.
+
+An AX header of `0x0360` can come from HSP 3.6 or 3.7. Automatic mode shows both interpretations
+when the mnemonic tables disagree. For example, `0x1e` is `resume` in 3.6 and `varprop` in 3.7. Use
+`--hsp-version 3.51`, `3.6` or `3.7` to select a table explicitly. Automatic mode refuses other
+header versions. AX files with `0x0300` or `0x0301` headers, from releases before 3.5, can be
+disassembled with `--hsp-version 3.51`. The official AX and executables of HSP 3.32 and 3.4 tested
+this way decoded without unknown opcodes, but the 3.51 table is not verified against those releases.
+Unknown tokens and invalid operand references are shown in the listing. A static target must start
+an instruction. The reader checks token widths, conditional displacements and statement boundaries.
+A truncated token, an empty CS or a CS that doesn't start with an instruction ends the command with
+an error before printing a listing, because the token stream can't be framed. Within an instruction,
+the reader also checks parentheses, expressions and mandatory operand positions in standard
+commands. Optional positions can use the runtime's defaults. A problem there is marked on the
+instruction's row with `[problem: ...]`, the listing continues with the next instruction, and a
+warning gives the count. The official compilers accept a missing mandatory operand, which fails only
+if the runtime executes the instruction, so the reader doesn't decide whether the code is reachable.
+A supplied expression that the runtime evaluates as a label is displayed as a dynamic target. A cut
+that leaves a legal instruction prefix can be indistinguishable if the AX section sizes are also
+rewritten. The operand rules follow the
+[OpenHSP runtime](https://github.com/onitama/OpenHSP/blob/456fd2c8c20e8dd26eebfe1f00f1e6adeb64058b/src/hsp3/hsp3code.cpp).
+
+The compiler emits bytecode string literals through `PutDS`, which can convert them for a UTF-8
+runtime. DLL names, exports, plug-in names, COM class references and module names go through
+`PutDSBuf`. Their bytes can follow the source encoding instead. In particular, a CP932 source
+with UTF-8 output can yield UTF-8 literals and CP932 metadata in the same AX. UTF-8 input can
+also yield UTF-8 metadata, depending on compiler settings. Both commands check typed metadata
+without using the runtime hints and warn when the two encodings fit with different results.
+In that case, they prefer CP932. Use
+`--metadata-encoding cp932` or `--metadata-encoding utf-8` to override the metadata decision
+without changing `--encoding`. An explicit `--encoding` applies to both literals and remaining
+text candidates. See the OpenHSP
+emitters in [3.6](https://github.com/onitama/OpenHSP/blob/b3f5abe784f94ba22efa37e114deeff922f6692a/src/hspcmp/codegen.cpp)
+and [3.7](https://github.com/onitama/OpenHSP/blob/456fd2c8c20e8dd26eebfe1f00f1e6adeb64058b/src/hspcmp/codegen.cpp#L2599-L2655).
+
+The table covers standard HSP mnemonics. HGIMG4 and other runtime or plug-in extensions can
+assign their own meanings to opcodes. The listing retains the token type, raw opcode, flags and
+operands for extensions, with an unknown opcode shown when there is no standard mnemonic.
+
+The opcode table in `bin/hsp-opcodes.tsv` includes the OpenHSP BSD three-clause notices and the
+revisions used for the mnemonic tables. Keep it next to the script when installing the tool.
+
+AX validation covers the DSINDEX and VARFIX records emitted by the official HSP 3.6 and 3.7
+compilers. Other EXOPT tags are rejected. OpenHSP 3.6 builds targeting native Linux x86-64 can
+produce divergent AX records, including 24-byte LIBDAT and 32-byte FINFO records. Their AX layout
+is outside the supported formats. The reader uses fixed record widths for the supported layout.
+
+`--clean` only empties directories that java-decompile created or initialized while they were empty
+(they have a `.java-decompile-output` marker). It refuses any other non-empty folder.
+
+## Tests
+
+To reproduce the Linux and Windows CI jobs, use Python 3.14 with the pinned test dependencies:
+
+```sh
+python -m pip install --only-binary=:all: -r requirements-test.txt
+python tests/run_ci.py
+```
+
+The suite also runs `go vet` and `go test` for `go-inspect` and checks that the executable in
+`bin/native` matches a fresh build, so build it first with `python src/go-inspect/build.py` and keep
+Go on `PATH`.
+
+The CI runner fails on skipped tests. Two Inno Setup tests need permission to create symbolic
+links, which on Windows requires Developer Mode or the appropriate privilege.
+
+For a local run that allows skips when optional dependencies or permissions are missing:
+
+```sh
+python3 -m unittest discover -s tests
+```
+
+The tests build their inputs in code (small PE files for `bpl-xref`, a blueprint export for
+`kismet-trace`, localization files and saves for `ue-locres` and `ue-save`, installers of every
+format for `inno-unpack` and `nsis-script`, DPMX archives for `hsp-unpack`), so no real binaries or
+games are needed. The `inno-unpack`, `nsis-script` and `hsp-unpack` tests also read outputs built by
+the official Inno Setup, NSIS and HSP compilers. Their fixture directories contain the sources,
+generation recipes, provenance and licenses. The packed executables in the corpus have been trimmed
+so they cannot run.
+The `go-inspect` tests read executables built from a small program by the official Go toolchains, in
+`tests/fixtures/go` with the recipe, toolchain hashes and the reference data taken from the same
+program built with symbols. Its Go tests also build function tables of every layout in code and fuzz
+the parsers (`go test -fuzz FuzzNew ./internal/pclntab` and likewise `FuzzOpen` and `FuzzAnalyze`).
+The `ue-locres` and `ue-save` tests also read `.locres` files and saves copied from other
+repositories into `tests/fixtures/ue` with their commits, hashes and licenses.
+The `bpl-xref` tests need `pefile` and are
+skipped without it, the `vcall` ones also need `capstone`, and the `inno-unpack` tests that check XXH128 digests need `xxhash`.
+
+## License
+
+The repository uses the MIT license in `LICENSE`. `src/go-inspect` follows the table layouts and
+package name rules of the Go source tree, whose BSD three-clause license is in
+`src/go-inspect/LICENSE-Go`, and the Go fixtures carry the same license in
+`tests/fixtures/go/licenses`. The HSP opcode table carries its OpenHSP
+BSD three-clause notices in `bin/hsp-opcodes.tsv`.
